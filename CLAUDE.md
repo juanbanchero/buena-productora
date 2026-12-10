@@ -9,6 +9,7 @@ Single-purpose Python application that combines web automation, credential manag
 ## Module Structure
 - `main.py` - Main application with GUI and automation core
 - `credential_manager.py` - Secure credential storage and encryption
+- `seleccion.py` - Cómo una fila de la planilla elige Sector y Valor (tarifa) en el POS: texto normalizado, exacta primero, nunca "la primera opción". Tests en `tests/` (`python -m unittest discover -s tests`)
 - `credentials.json` - Google Sheets API credentials
 - `sessions/` - Claude Code session management
 

@@ -82,6 +82,9 @@ hiddenimports = [
     'selenium.webdriver.remote.webdriver',
     'selenium.webdriver.remote.webelement',
 
+    # Módulos propios
+    'seleccion',
+
     # Cryptography (CRITICAL - credential_manager.py uses Fernet)
     'cryptography',
     'cryptography.fernet',
