@@ -46,6 +46,7 @@ import sys
 import re
 import json
 from credential_manager import CredentialManager
+import seleccion
 from version import __version__
 import updater
 
@@ -105,6 +106,7 @@ class TicketAutomation:
         self.selected_event = None
         self.current_row = None
         self.headless_mode = headless_mode  # Configuración para producción
+        self.ultimo_error = None  # Motivo legible de la última fila fallida
         
     def setup_driver(self):
         """Configura el driver de Chrome con optimizaciones de performance"""
@@ -1062,6 +1064,81 @@ class TicketAutomation:
             return False
 
 
+    def _fallar_fila(self, motivo):
+        """Deja el motivo para que process_* lo escriba en 'Resultado'."""
+        self.ultimo_error = motivo
+        self.log(f"  ✗ {motivo}")
+        self.log("  ⏭️  Saltando esta entrada...")
+        return False
+
+    def _leer_opciones(self, xpath, timeout):
+        """Opciones abiertas de un desplegable y su texto. Usa textContent
+        (no .text, que vuelve vacío mientras dura la animación de apertura) y
+        espera a que ninguna esté vacía. Lista vacía si no aparece ninguna."""
+        fin = time.time() + timeout
+        opciones, textos = [], []
+        while time.time() < fin:
+            opciones = self.driver.find_elements(By.XPATH, xpath)
+            textos = [(o.get_attribute('textContent') or '').strip() for o in opciones]
+            if opciones and all(textos):
+                break
+            time.sleep(0.2)
+        return opciones, textos
+
+    def _seleccionar_sector_y_tarifa(self, row_data):
+        """PASO 2 y 3. Devuelve True si quedaron elegidos el sector y la tarifa
+        que pide la fila. Nunca cae en 'la primera opción': si la fila no se
+        resuelve a una única opción, la fila falla con el motivo."""
+        sector = row_data.get('Sector', '')
+        valor = row_data.get('Valor', '')
+        listbox_xpath = "//button[contains(@id, 'headlessui-listbox-button')]"
+        opcion_xpath = "//li[contains(@id, 'headlessui-listbox-option')]"
+
+        # PASO 2: Sector
+        self.log(f"2. Seleccionando sector: {sector}")
+        try:
+            sector_buttons = self.driver.find_elements(By.XPATH, listbox_xpath)
+            if len(sector_buttons) < 2:
+                return self._fallar_fila("No se encontró el selector de Sector")
+            self.driver.execute_script("arguments[0].click();", sector_buttons[1])
+            opciones, textos = self._leer_opciones(opcion_xpath, timeout=5)
+            self.log(f"  Sectores disponibles: {textos}")
+            try:
+                idx = seleccion.elegir_sector(sector, textos)
+            except seleccion.SeleccionError as e:
+                self.driver.execute_script("document.body.click();")
+                return self._fallar_fila(f"Error - {e}")
+            self.driver.execute_script("arguments[0].click();", opciones[idx])
+            time.sleep(0.5)
+            # Verificar que el POS quedó con ese sector (no con otro parecido)
+            elegido = self.driver.find_elements(By.XPATH, listbox_xpath)[1].text.strip()
+            if seleccion.normalizar(elegido) != seleccion.normalizar(textos[idx]):
+                return self._fallar_fila(
+                    f"Error - Se pidió sector '{textos[idx]}' y el POS quedó en '{elegido}'")
+            self.log(f"  ✓ Sector seleccionado: {textos[idx]}")
+        except Exception as e:
+            return self._fallar_fila(f"Error - No se pudo seleccionar sector: {str(e)[:80]}")
+
+        # PASO 3: Tarifa
+        self.log(f"3. Seleccionando tarifa: {valor}")
+        try:
+            tarifa_button = WebDriverWait(self.driver, 5).until(
+                EC.element_to_be_clickable((By.XPATH, "//button[contains(@id, 'headlessui-combobox-button')]")))
+            self.driver.execute_script("arguments[0].click();", tarifa_button)
+            opciones, textos = self._leer_opciones(
+                "//li[contains(@id, 'headlessui-combobox-option')]", timeout=3)
+            try:
+                idx = seleccion.elegir_tarifa(valor, textos)
+            except seleccion.SeleccionError as e:
+                self.driver.execute_script("document.body.click();")
+                return self._fallar_fila(f"Error - {e}")
+            self.driver.execute_script("arguments[0].click();", opciones[idx])
+            self.log(f"  ✓ Tarifa seleccionada: {textos[idx]}")
+            time.sleep(0.3)
+        except Exception as e:
+            return self._fallar_fila(f"Error - No se pudo seleccionar tarifa: {str(e)[:80]}")
+        return True
+
     def emitir_ticket_completo(self, row_data, row_number):
         """Proceso completo de emisión de ticket siguiendo el flujo exacto"""
         start_time = time.time()  # Inicio del timer de performance
@@ -1204,114 +1281,10 @@ class TicketAutomation:
                         description="primera función"
                     )
             
-            # PASO 2: Seleccionar sector
-            sector = str(row_data.get('Sector', '')).strip()
-            if sector:
-                self.log(f"2. Seleccionando sector: {sector}")
-                # Click en el segundo listbox (sector)
-                sector_buttons = self.driver.find_elements(By.XPATH, 
-                    "//button[contains(@id, 'headlessui-listbox-button')]")
-                
-                if len(sector_buttons) > 1:
-                    if self.headless_mode:
-                        self.driver.execute_script("arguments[0].click();", sector_buttons[1])
-                    else:
-                        sector_buttons[1].click()
-                    
-                    # Buscar y clickear el sector correcto
-                    try:
-                        # Buscar match parcial del sector
-                        sector_option = self.driver.find_element(By.XPATH, 
-                            f"//li[contains(@id, 'headlessui-listbox-option')][contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '{sector.lower()}')]")
-                        if self.headless_mode:
-                            self.driver.execute_script("arguments[0].click();", sector_option)
-                        else:
-                            sector_option.click()
-                    except:
-                        # Si no encuentra, seleccionar el primero
-                        self.wait_and_click(
-                            "//li[contains(@id, 'headlessui-listbox-option')][1]",
-                            timeout=3,
-                            description="primer sector disponible"
-                        )
-            
-            # PASO 3: Seleccionar tarifa - usar valor del Sheet
-            valor_sheet = str(row_data.get('Valor', '')).strip()
-            self.log(f"3. Seleccionando tarifa: {valor_sheet}")
-
-            try:
-                # Click en el botón del combobox para abrir dropdown (NO escribir en el input)
-                tarifa_button = WebDriverWait(self.driver, 5).until(
-                    EC.element_to_be_clickable((By.XPATH, "//button[contains(@id, 'headlessui-combobox-button')]"))
-                )
-                tarifa_button.click()
-                time.sleep(0.5)
-
-                # Obtener TODAS las opciones visibles del dropdown
-                opciones = WebDriverWait(self.driver, 3).until(
-                    EC.presence_of_all_elements_located((By.XPATH, "//li[contains(@id, 'headlessui-combobox-option')]"))
-                )
-
-                # Buscar la opción que matchee exactamente el valor del sheet
-                opcion_encontrada = None
-                for opcion in opciones:
-                    texto_opcion = opcion.text.strip()
-                    if texto_opcion == valor_sheet:
-                        opcion_encontrada = opcion
-                        break
-
-                # Si no hay match exacto, buscar por coincidencia parcial (nombre de tarifa)
-                if not opcion_encontrada:
-                    buscar_texto = valor_sheet.split(' -')[0].strip() if ' -' in valor_sheet else valor_sheet
-                    for opcion in opciones:
-                        texto_opcion = opcion.text.strip()
-                        if texto_opcion.startswith(buscar_texto + ' -'):
-                            if opcion_encontrada is None:
-                                opcion_encontrada = opcion
-                            elif '$ 0,00' not in texto_opcion:
-                                # Preferir la opción con precio real sobre la gratuita
-                                opcion_encontrada = opcion
-
-                if opcion_encontrada:
-                    texto_seleccionado = opcion_encontrada.text.strip()
-                    if self.headless_mode:
-                        self.driver.execute_script("arguments[0].click();", opcion_encontrada)
-                    else:
-                        opcion_encontrada.click()
-                    self.log(f"  ✓ Tarifa seleccionada: {texto_seleccionado}")
-                    time.sleep(0.3)
-                else:
-                    nombres_opciones = [o.text.strip() for o in opciones]
-                    self.log(f"  ✗ Tarifa '{valor_sheet}' no encontrada en opciones: {nombres_opciones}")
-
-                    # Actualizar Sheet con error
-                    if self.sheet:
-                        try:
-                            error_msg = f"ERROR: Tarifa '{valor_sheet}' no encontrada"
-                            self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                        except:
-                            pass
-
-                    self.log(f"  ⏭️  Saltando esta entrada...")
-                    self._navigate_to_sale_page()
-                    return
-
-            except Exception as e:
-                self.log(f"  ✗ Error seleccionando tarifa: {e}")
-                import traceback
-                self.log(f"  Detalle: {traceback.format_exc()}")
-
-                # Actualizar Sheet con error
-                if self.sheet:
-                    try:
-                        error_msg = f"ERROR: No se pudo seleccionar tarifa"
-                        self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                    except:
-                        pass
-
-                self.log(f"  ⏭️  Saltando esta entrada...")
+            # PASO 2 y 3: Sector y tarifa (reglas en seleccion.py)
+            if not self._seleccionar_sector_y_tarifa(row_data):
                 self._navigate_to_sale_page()
-                return
+                return None
 
             # PASO 4: Cantidad (siempre 1, ya viene por defecto)
             self.log("4. Cantidad: 1 (default)")
@@ -1799,114 +1772,10 @@ class TicketAutomation:
                         description="primera función"
                     )
 
-            # PASO 2: Seleccionar sector (IDÉNTICO A NOMINADOS)
-            sector = str(row_data.get('Sector', '')).strip()
-            if sector:
-                self.log(f"2. Seleccionando sector: {sector}")
-                # Click en el segundo listbox (sector)
-                sector_buttons = self.driver.find_elements(By.XPATH,
-                    "//button[contains(@id, 'headlessui-listbox-button')]")
-
-                if len(sector_buttons) > 1:
-                    if self.headless_mode:
-                        self.driver.execute_script("arguments[0].click();", sector_buttons[1])
-                    else:
-                        sector_buttons[1].click()
-
-                    # Buscar y clickear el sector correcto
-                    try:
-                        # Buscar match parcial del sector
-                        sector_option = self.driver.find_element(By.XPATH,
-                            f"//li[contains(@id, 'headlessui-listbox-option')][contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '{sector.lower()}')]")
-                        if self.headless_mode:
-                            self.driver.execute_script("arguments[0].click();", sector_option)
-                        else:
-                            sector_option.click()
-                    except:
-                        # Si no encuentra, seleccionar el primero
-                        self.wait_and_click(
-                            "//li[contains(@id, 'headlessui-listbox-option')][1]",
-                            timeout=3,
-                            description="primer sector disponible"
-                        )
-
-            # PASO 3: Seleccionar tarifa - usar valor del Sheet (IDÉNTICO A NOMINADOS)
-            valor_sheet = str(row_data.get('Valor', '')).strip()
-            self.log(f"3. Seleccionando tarifa: {valor_sheet}")
-
-            try:
-                # Click en el botón del combobox para abrir dropdown (NO escribir en el input)
-                tarifa_button = WebDriverWait(self.driver, 5).until(
-                    EC.element_to_be_clickable((By.XPATH, "//button[contains(@id, 'headlessui-combobox-button')]"))
-                )
-                tarifa_button.click()
-                time.sleep(0.5)
-
-                # Obtener TODAS las opciones visibles del dropdown
-                opciones = WebDriverWait(self.driver, 3).until(
-                    EC.presence_of_all_elements_located((By.XPATH, "//li[contains(@id, 'headlessui-combobox-option')]"))
-                )
-
-                # Buscar la opción que matchee exactamente el valor del sheet
-                opcion_encontrada = None
-                for opcion in opciones:
-                    texto_opcion = opcion.text.strip()
-                    if texto_opcion == valor_sheet:
-                        opcion_encontrada = opcion
-                        break
-
-                # Si no hay match exacto, buscar por coincidencia parcial (nombre de tarifa)
-                if not opcion_encontrada:
-                    buscar_texto = valor_sheet.split(' -')[0].strip() if ' -' in valor_sheet else valor_sheet
-                    for opcion in opciones:
-                        texto_opcion = opcion.text.strip()
-                        if texto_opcion.startswith(buscar_texto + ' -'):
-                            if opcion_encontrada is None:
-                                opcion_encontrada = opcion
-                            elif '$ 0,00' not in texto_opcion:
-                                # Preferir la opción con precio real sobre la gratuita
-                                opcion_encontrada = opcion
-
-                if opcion_encontrada:
-                    texto_seleccionado = opcion_encontrada.text.strip()
-                    if self.headless_mode:
-                        self.driver.execute_script("arguments[0].click();", opcion_encontrada)
-                    else:
-                        opcion_encontrada.click()
-                    self.log(f"  ✓ Tarifa seleccionada: {texto_seleccionado}")
-                    time.sleep(0.3)
-                else:
-                    nombres_opciones = [o.text.strip() for o in opciones]
-                    self.log(f"  ✗ Tarifa '{valor_sheet}' no encontrada en opciones: {nombres_opciones}")
-
-                    # Actualizar Sheet con error
-                    if self.sheet:
-                        try:
-                            error_msg = f"ERROR: Tarifa '{valor_sheet}' no encontrada"
-                            self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                        except:
-                            pass
-
-                    self.log(f"  ⏭️  Saltando esta entrada...")
-                    self._navigate_to_sale_page()
-                    return
-
-            except Exception as e:
-                self.log(f"  ✗ Error seleccionando tarifa: {e}")
-                import traceback
-                self.log(f"  Detalle: {traceback.format_exc()}")
-
-                # Actualizar Sheet con error
-                if self.sheet:
-                    try:
-                        error_msg = f"ERROR: No se pudo seleccionar tarifa"
-                        self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                    except:
-                        pass
-
-                self.log(f"  ⏭️  Saltando esta entrada...")
+            # PASO 2 y 3: Sector y tarifa (reglas en seleccion.py)
+            if not self._seleccionar_sector_y_tarifa(row_data):
                 self._navigate_to_sale_page()
-                return
+                return None
 
             # PASO 4: Cantidad (DIFERENTE - Leer y llenar cantidad)
             cantidad = str(row_data.get('Cantidad', '1'))
@@ -2203,6 +2072,7 @@ class TicketAutomation:
                         continue
                     
                     # Emitir ticket
+                    self.ultimo_error = None
                     ticket_number = self.emitir_ticket_completo(row, idx)
 
                     if ticket_number == "ERROR_DNI_DUPLICADO":
@@ -2218,7 +2088,7 @@ class TicketAutomation:
                         self.log(f"✓ Ticket emitido y actualizado en Sheet: {ticket_number}")
                     else:
                         # Marcar error genérico de procesamiento
-                        worksheet.update_cell(idx, resultado_col, 'Error - No se procesó')
+                        worksheet.update_cell(idx, resultado_col, self.ultimo_error or 'Error - No se procesó')
                         errors += 1
                         self.log(f"⚠️ Error genérico: ticket_number = {ticket_number}")
                     
@@ -2292,6 +2162,7 @@ class TicketAutomation:
                         continue
 
                     # LLAMAR FUNCIÓN INNOMINADA
+                    self.ultimo_error = None
                     ticket_number = self.emitir_ticket_innominado(row, idx)
 
                     if ticket_number == "ERROR_DNI_DUPLICADO":
@@ -2307,7 +2178,7 @@ class TicketAutomation:
                         self.log(f"✓ Ticket innominado emitido y actualizado en Sheet: {ticket_number}")
                     else:
                         # Marcar error genérico de procesamiento
-                        worksheet.update_cell(idx, resultado_col, 'Error - No se procesó')
+                        worksheet.update_cell(idx, resultado_col, self.ultimo_error or 'Error - No se procesó')
                         errors += 1
                         self.log(f"⚠️ Error genérico: ticket_number = {ticket_number}")
 
