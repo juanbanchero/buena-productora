@@ -35,8 +35,14 @@
     llaman "Buena" con distinto precio.
   ?evento=pde — evento 20200: una función ("5/1/2027, 7:00 p.m.") ya elegida,
     sector vacío (el botón muestra U+200C) con "General" y "Vip Buena", tarifa
-    deshabilitada hasta elegir sector. Las tarifas de este evento NO se vieron:
-    acá "Vip Buena" tiene una sola, para cubrir ese caso.
+    deshabilitada hasta elegir sector. Las tarifas son las que se vieron con
+    sesión: en "General" hay DOS "Cortesía - $ 0,00 + $ 0,00" idénticas. En el
+    POS son tarifas distintas (otro id, y pueden tener otro cupo, otro máximo
+    u otra configuración de asistentes), pero la opción solo muestra el texto:
+    en la página las distingue nada más que el orden. window.estado.rateIndice
+    dice cuál quedó elegida (su posición en la lista completa del sector).
+  ?evento=una_tarifa — como pde, pero "Vip Buena" tiene una sola tarifa.
+  ?quitar=General:2 — saca esa tarifa del sector (p. ej. se agotó).
   ?evento=unico — una función, un sector y una tarifa: todo viene elegido.
 
   ?flujo=calendario — evento con selección por calendario: no hay desplegable
@@ -100,6 +106,21 @@ const EVENTOS = {
     funciones: [{id: 1, texto: '5/1/2027, 7:00 p.m.'}],
     sectores: [
       {id: 10, texto: 'General', tarifas: [
+        'Buena - $ 280.000,00 + $ 28.000,00',
+        'Buena - $ 240.000,00 + $ 24.000,00',
+        'Cortesía - $ 0,00 + $ 0,00',
+        'Cortesía - $ 0,00 + $ 0,00',
+        'Buena - $ 0,00 + $ 0,00']},
+      {id: 12, texto: 'Vip Buena', tarifas: [
+        'Buena - $ 340.000,00 + $ 34.000,00',
+        'Cortesía - $ 0,00 + $ 0,00',
+        'Buena - $ 0,00 + $ 0,00']},
+    ],
+  },
+  una_tarifa: {
+    funciones: [{id: 1, texto: '5/1/2027, 7:00 p.m.'}],
+    sectores: [
+      {id: 10, texto: 'General', tarifas: [
         'Buena - $ 150.000,00 + $ 15.000,00',
         'Cortesía - $ 0,00 + $ 0,00']},
       {id: 12, texto: 'Vip Buena', tarifas: ['Buena - $ 250.000,00 + $ 25.000,00']},
@@ -112,6 +133,10 @@ const EVENTOS = {
 };
 const EVENTO = EVENTOS[params.get('evento') || 'prueba'];
 const FUNCIONES = EVENTO.funciones, SECTORES = EVENTO.sectores;
+if (params.get('quitar')) {
+  const [sector, indice] = params.get('quitar').split(':');
+  SECTORES.find(s => s.texto === sector).tarifas.splice(Number(indice), 1);
+}
 const unica = lista => (lista.length === 1 ? lista[0] : null);
 // Cuánto tarda el formulario en redibujarse al cambiar la función. El POS lo
 // hace en el mismo click (Sale-*.js: el onChange de la función pone sector y
@@ -121,7 +146,7 @@ const unica = lista => (lista.length === 1 ? lista[0] : null);
 const DEMORA_MS = EVENTO === EVENTOS.prueba ? 150 : 0;
 const TIPOS_DOC = ['DNI', 'CI', 'Pasaporte', 'Otro'];
 
-window.estado = {show: null, sector: null, rate: null, documentType: null, clicksContinuar: 0};
+window.estado = {show: null, sector: null, rate: null, rateIndice: null, documentType: null, clicksContinuar: 0};
 
 let contador = 0;
 const rid = () => `:r${(contador++).toString(36)}:`;
@@ -215,10 +240,12 @@ function combobox({nombre, etiqueta, opciones, deshabilitado, alElegir, elegida}
     setTimeout(() => {
       if (!abiertos.has(d)) return;
       lista = crear(VIEJO ? 'ul' : 'div', {id: `headlessui-combobox-options-${rid()}`, role: 'listbox'});
-      // El POS saca de la lista la tarifa que ya está elegida
-      const visibles = opciones.filter(texto => texto !== window.estado.rate);
+      // El POS saca de la lista la tarifa que ya está elegida (la compara por
+      // id, no por texto: de dos idénticas saca solo la elegida)
+      const visibles = opciones.map((texto, indice) => ({texto, indice}))
+        .filter(o => o.indice !== window.estado.rateIndice);
       if (!visibles.length) lista.appendChild(crear('span', {class: 'm-2 block', text: 'No results'}));
-      visibles.forEach(texto => {
+      visibles.forEach(({texto, indice}) => {
         const item = crear(VIEJO ? 'li' : 'div',
           {id: `headlessui-combobox-option-${rid()}`, role: 'option', tabindex: '-1'},
           [crear('div', {class: 'flex items-center space-x-3'}, [crear('span', {class: 'block truncate', text: texto})])]);
@@ -226,7 +253,7 @@ function combobox({nombre, etiqueta, opciones, deshabilitado, alElegir, elegida}
         item.addEventListener(VIEJO ? 'click' : 'mousedown', e => {
           e.preventDefault();
           if (e.button !== 0) return;
-          input.value = texto; d.cerrar(); alElegir(texto);
+          input.value = texto; d.cerrar(); alElegir(texto, indice);
         });
         lista.appendChild(item);
       });
@@ -277,9 +304,11 @@ let huecoTarifa = crear('div');
 function montarTarifa(sector) {
   const tarifas = sector ? sector.tarifas : [];
   window.estado.rate = unica(tarifas);  // getUniqueRate()
+  window.estado.rateIndice = unica(tarifas) ? 0 : null;
   const c = combobox({
     nombre: 'items.0.rate', etiqueta: 'Tarifa', opciones: tarifas, elegida: window.estado.rate,
-    deshabilitado: !sector, alElegir: texto => { window.estado.rate = texto; actualizar(); }});
+    deshabilitado: !sector,
+    alElegir: (texto, indice) => { window.estado.rate = texto; window.estado.rateIndice = indice; actualizar(); }});
   huecoTarifa.replaceWith(c.raiz);
   huecoTarifa = c.raiz;
 }
