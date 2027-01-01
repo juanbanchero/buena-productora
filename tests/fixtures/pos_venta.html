@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<!--
+  Maqueta de la página de venta del POS de BuenaLive (/events/{id}/sale) para
+  probar la ticketera SIN sesión y SIN emitir nada. No es el POS: es un modelo
+  armado leyendo el bundle público de producción (deploy del 20-25/12/2026,
+  archivos lib-*.js y Sale-*.js). Reproduce lo que le importa a la ticketera:
+
+  ?pos=nuevo (por defecto) — POS actual, Headless UI v2:
+    - El botón de cada desplegable tiene como id el NOMBRE DEL CAMPO
+      ("items.0.show", "items.0.sector", "holders.0.documentType") y
+      aria-haspopup="listbox". Ya no existe "headlessui-listbox-button-…".
+    - Las opciones son <div role="option" id="headlessui-listbox-option-…">
+      (antes <li>).
+    - El botón abre con pointerdown de mouse, o con click si no hubo mouse.
+    - La opción de un desplegable elige en "click".
+    - La opción del combobox de tarifa elige en "mousedown" (NO en click).
+    - Un desplegable abierto se cierra con mousedown + click afuera.
+    - Cantidad es un input controlado por React (asignar el.value y disparar
+      'input' no cambia la cantidad real) y se recorta al máximo de la tarifa.
+    - Sector deshabilitado hasta elegir función; tarifa hasta elegir sector; el
+      combobox de tarifa se vuelve a montar (ids nuevos) al cambiar el sector.
+
+  ?pos=viejo — POS hasta el 9/12/2026, Headless UI v1: ids
+    "headlessui-listbox-button-…", opciones <li>, todo elige en "click".
+
+  ?flujo=calendario — evento con selección por calendario: no hay desplegable
+    de función.
+  ?flujo=mapa — evento con mapa de butacas: no hay desplegable de sector ni
+    combobox de tarifa.
+
+  window.estado guarda lo elegido, para que los tests lo lean.
+-->
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Web Pos</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; }
+  .campo { position: relative; width: 320px; margin-bottom: 16px; }
+  label { display: block; font-size: 13px; }
+  button.select, input { width: 100%; padding: 8px; text-align: left; box-sizing: border-box; }
+  [role=listbox] { position: absolute; z-index: 10; width: 100%; background: #fff; border: 1px solid #999; }
+  [role=option] { padding: 8px; }
+</style>
+</head>
+<body>
+<h2>Hernan Cattaneo Sunsetstrip BA 2027</h2>
+<form id="venta"></form>
+<script>
+const params = new URLSearchParams(location.search);
+const VIEJO = params.get('pos') === 'viejo';
+const FLUJO = params.get('flujo') || 'general';
+const NNBSP = '\u202f', NBSP = '\u00a0';
+
+// Así formatea Chrome en español (Luxon DATETIME_SHORT): espacio angosto antes
+// de "p." y espacio duro antes de "m.".
+const FUNCIONES = [
+  {id: 1, texto: `5/1/2027, 7:00${NNBSP}p.${NBSP}m.`},
+  {id: 2, texto: `6/1/2027, 7:00${NNBSP}p.${NBSP}m.`},
+];
+const SECTORES = [
+  {id: 10, texto: 'General', tarifas: [
+    `Buena - $${NBSP}50.000,00 + $${NBSP}5.000,00`,
+    `Cortesía - $${NBSP}0,00 + $${NBSP}0,00`]},
+  {id: 11, texto: 'Mesas Vip Buena', tarifas: []},
+  {id: 12, texto: 'Vip Buena', tarifas: [
+    `Buena - $${NBSP}120.000,00 + $${NBSP}12.000,00`,
+    `Buena - $${NBSP}0,00 + $${NBSP}0,00`,
+    `Cortesía - $${NBSP}0,00 + $${NBSP}0,00`]},
+];
+const TIPOS_DOC = ['DNI', 'CI', 'Pasaporte', 'Otro'];
+
+window.estado = {show: null, sector: null, rate: null, documentType: null, clicksContinuar: 0};
+
+let contador = 0;
+const rid = () => `:r${(contador++).toString(36)}:`;
+const ZWNJ = '\u200c';  // lo que muestra el POS en un desplegable vacío
+const abiertos = new Set();
+
+function crear(tag, attrs = {}, hijos = []) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (v !== false && v != null) el.setAttribute(k, v === true ? '' : v);
+  }
+  hijos.forEach(h => el.appendChild(h));
+  return el;
+}
+
+// Cierre por click afuera, con la semántica de cada versión.
+let ultimoMousedown = null;
+document.addEventListener('mousedown', e => { ultimoMousedown = e.target; }, true);
+document.addEventListener('click', e => {
+  if (!VIEJO && !ultimoMousedown) return;  // v2: un click suelto no cierra
+  ultimoMousedown = null;
+  for (const d of [...abiertos]) if (!d.raiz.contains(e.target)) d.cerrar();
+}, true);
+
+function desplegable({nombre, etiqueta, opciones, deshabilitado, alElegir}) {
+  const raiz = crear('div', {class: 'campo'});
+  const idBoton = VIEJO ? `headlessui-listbox-button-${rid()}` : nombre;
+  raiz.appendChild(crear('label', {for: nombre, text: etiqueta}));
+  const valor = crear('span', {class: 'block truncate', text: ZWNJ});
+  const boton = crear('button', {
+    id: idBoton, type: 'button', class: 'select relative w-full cursor-default rounded-md',
+    'aria-haspopup': 'listbox', 'aria-expanded': 'false', disabled: deshabilitado,
+  }, [valor]);
+  raiz.appendChild(boton);
+  let lista = null;
+  const d = {raiz, boton};
+
+  d.cerrar = () => { if (lista) { lista.remove(); lista = null; } abiertos.delete(d); boton.setAttribute('aria-expanded', 'false'); };
+  d.abrir = () => {
+    boton.setAttribute('aria-expanded', 'true');
+    abiertos.add(d);
+    // Las opciones se montan un instante después (render de React + transición)
+    setTimeout(() => {
+      if (!abiertos.has(d)) return;
+      lista = crear(VIEJO ? 'ul' : 'div', {id: `headlessui-listbox-options-${rid()}`, role: 'listbox'});
+      opciones.forEach(op => {
+        const item = crear(VIEJO ? 'li' : 'div',
+          {id: `headlessui-listbox-option-${rid()}`, role: 'option', tabindex: '-1', class: 'relative cursor-default py-2'},
+          [crear('div', {class: 'flex items-center space-x-3'}, [crear('span', {class: 'font-normal block truncate', text: op.texto})])]);
+        item.addEventListener('click', () => { valor.textContent = op.texto; d.cerrar(); alElegir(op); });
+        lista.appendChild(item);
+      });
+      raiz.appendChild(lista);
+    }, 60);
+  };
+  const alternar = () => (abiertos.has(d) ? d.cerrar() : d.abrir());
+  if (VIEJO) {
+    boton.addEventListener('click', alternar);
+  } else {
+    // useHandleToggle de Headless UI v2
+    let ultimoPuntero = null;
+    boton.addEventListener('pointerdown', e => {
+      ultimoPuntero = e.pointerType;
+      if (!boton.disabled && e.pointerType === 'mouse' && e.button === 0) { e.preventDefault(); alternar(); }
+    });
+    boton.addEventListener('click', () => { if (ultimoPuntero !== 'mouse' && !boton.disabled) alternar(); });
+  }
+  d.limpiar = () => { valor.textContent = ZWNJ; };
+  return d;
+}
+
+function combobox({nombre, etiqueta, opciones, deshabilitado, alElegir}) {
+  const raiz = crear('div', {class: 'campo'});
+  raiz.appendChild(crear('label', {for: nombre, text: etiqueta}));
+  const input = crear('input', {
+    id: VIEJO ? `headlessui-combobox-input-${rid()}` : nombre, role: 'combobox',
+    autocomplete: 'off', disabled: deshabilitado});
+  const boton = crear('button', {
+    id: `headlessui-combobox-button-${rid()}`, type: 'button', tabindex: '-1',
+    'aria-haspopup': 'listbox', disabled: deshabilitado, text: '▾',
+    style: 'position:absolute; right:0; bottom:0; width:32px'});
+  raiz.appendChild(input); raiz.appendChild(boton);
+  let lista = null;
+  const d = {raiz, boton};
+  d.cerrar = () => { if (lista) { lista.remove(); lista = null; } abiertos.delete(d); };
+  d.abrir = () => {
+    abiertos.add(d);
+    setTimeout(() => {
+      if (!abiertos.has(d)) return;
+      lista = crear(VIEJO ? 'ul' : 'div', {id: `headlessui-combobox-options-${rid()}`, role: 'listbox'});
+      if (!opciones.length) lista.appendChild(crear('span', {class: 'm-2 block', text: 'No results'}));
+      opciones.forEach(texto => {
+        const item = crear(VIEJO ? 'li' : 'div',
+          {id: `headlessui-combobox-option-${rid()}`, role: 'option', tabindex: '-1'},
+          [crear('div', {class: 'flex items-center space-x-3'}, [crear('span', {class: 'block truncate', text: texto})])]);
+        // v2: elige en mousedown. v1: en click.
+        item.addEventListener(VIEJO ? 'click' : 'mousedown', e => {
+          e.preventDefault();
+          if (e.button !== 0) return;
+          input.value = texto; d.cerrar(); alElegir(texto);
+        });
+        lista.appendChild(item);
+      });
+      raiz.appendChild(lista);
+    }, 60);
+  };
+  boton.addEventListener('click', () => { if (!boton.disabled) (abiertos.has(d) ? d.cerrar() : d.abrir()); });
+  return d;
+}
+
+// Campo Cantidad. En el POS nuevo es un input CONTROLADO por React: React
+// intercepta el.value (su "value tracker") y solo llama a onChange si el valor
+// del DOM difiere del que él recuerda; el estado se recorta a [1, MAXIMO] y el
+// campo se vuelve a dibujar con el estado. En el POS viejo era un input común
+// que se leía al enviar.
+const MAXIMO = 6;
+function campoCantidad(input) {
+  const nativo = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  window.estado.quantity = 1;
+  nativo.set.call(input, '1');
+  if (VIEJO) {
+    input.addEventListener('input', () => { window.estado.quantity = Number(input.value); });
+    return;
+  }
+  let recordado = '1';
+  Object.defineProperty(input, 'value', {
+    configurable: true,
+    get() { return nativo.get.call(this); },
+    set(v) { recordado = String(v); nativo.set.call(this, v); },
+  });
+  input.addEventListener('input', () => {
+    const actual = nativo.get.call(input);
+    if (actual === recordado) return;  // para React "no cambió": no hay onChange
+    const n = Number(actual);
+    window.estado.quantity = Number.isFinite(n) ? Math.max(1, Math.min(MAXIMO, n)) : 1;
+    input.value = String(window.estado.quantity);  // re-render con el estado
+  });
+}
+
+const form = document.getElementById('venta');
+const continuar = crear('button', {type: 'submit', class: 'self-end bg-primary-600', disabled: true, text: 'Continuar'});
+const actualizar = () => {
+  const e = window.estado;
+  continuar.disabled = FLUJO === 'general' ? !(e.show && e.sector && e.rate) : !e.show;
+};
+
+let huecoTarifa = crear('div');
+function montarTarifa(sector) {
+  const c = combobox({
+    nombre: 'items.0.rate', etiqueta: 'Tarifa', opciones: sector ? sector.tarifas : [],
+    deshabilitado: !sector, alElegir: texto => { window.estado.rate = texto; actualizar(); }});
+  huecoTarifa.replaceWith(c.raiz);
+  huecoTarifa = c.raiz;
+}
+
+let selSector = null;
+function montarSector(habilitado) {
+  const nuevo = desplegable({
+    nombre: 'items.0.sector', etiqueta: 'Sector', opciones: SECTORES, deshabilitado: !habilitado,
+    alElegir: op => { window.estado.sector = op.texto; window.estado.rate = null; montarTarifa(op); actualizar(); }});
+  if (selSector) selSector.raiz.replaceWith(nuevo.raiz); else form.appendChild(nuevo.raiz);
+  selSector = nuevo;
+}
+
+if (FLUJO === 'calendario') {
+  form.appendChild(crear('div', {id: 'calendario', text: 'Enero 2027 (calendario de funciones)'}));
+  window.estado.show = null;
+} else {
+  form.appendChild(desplegable({
+    nombre: 'items.0.show', etiqueta: 'Función', opciones: FUNCIONES, deshabilitado: false,
+    alElegir: op => {
+      window.estado.show = op.texto; window.estado.sector = null; window.estado.rate = null;
+      if (FLUJO !== 'mapa') {
+        // El POS habilita el sector recién cuando procesa la función
+        setTimeout(() => { montarSector(true); montarTarifa(null); actualizar(); }, 150);
+      }
+      actualizar();
+    }}).raiz);
+}
+if (FLUJO !== 'mapa') {
+  montarSector(false);
+  form.appendChild(huecoTarifa);
+  montarTarifa(null);
+  const cantidad = crear('input', {id: 'items.0.quantity', name: 'items.0.quantity', type: 'number'});
+  form.appendChild(crear('div', {class: 'campo'}, [
+    crear('label', {for: 'items.0.quantity', text: 'Cantidad'}), cantidad]));
+  campoCantidad(cantidad);
+} else {
+  form.appendChild(crear('div', {id: 'mapa', text: '(mapa de butacas)'}));
+}
+form.appendChild(continuar);
+form.addEventListener('submit', e => { e.preventDefault(); window.estado.clicksContinuar++; });
+
+// Paso "Cargar asistentes": el desplegable de tipo de documento
+const asistentes = crear('div', {id: 'asistentes'});
+const cargar = crear('button', {type: 'button', text: 'Cargar asistentes'});
+cargar.addEventListener('click', () => {
+  asistentes.appendChild(crear('div', {class: 'campo'}, [
+    crear('label', {for: 'holders.0.firstName', text: 'Nombre'}),
+    crear('input', {id: 'holders.0.firstName', name: 'holders.0.firstName'})]));
+  asistentes.appendChild(desplegable({
+    nombre: 'holders.0.documentType', etiqueta: 'Tipo de documento',
+    opciones: TIPOS_DOC.map(t => ({texto: t})), deshabilitado: false,
+    alElegir: op => { window.estado.documentType = op.texto; }}).raiz);
+  cargar.remove();
+});
+document.body.appendChild(cargar);
+document.body.appendChild(asistentes);
+</script>
+</body>
+</html>
