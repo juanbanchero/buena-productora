@@ -6,7 +6,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from seleccion import SeleccionError, elegir_sector, elegir_tarifa, normalizar  # noqa: E402
+from seleccion import (  # noqa: E402
+    SeleccionError, elegir_sector, elegir_tarifa, normalizar, resolver_tarifa)
 
 NBSP = ' '
 
@@ -192,6 +193,87 @@ class TestDosTarifasConElMismoNombre(unittest.TestCase):
             elegir_tarifa('Cortesía - $ 0,00 + $ 0,00', puesta)
         with self.assertRaises(SeleccionError):
             elegir_tarifa('Buena - $ 185.000,00 + $ 18.500,00', puesta)
+
+
+# Tarifas del evento 20200 tal cual las mostró el POS el 1/1/2027 (vistas con
+# sesión, eligiendo el sector sin continuar). En General hay dos "Cortesía"
+# con el mismo texto: en el POS son tarifas distintas (otro id), pero en la
+# página nada las distingue salvo el orden.
+CORTESIA = 'Cortesía - $ 0,00 + $ 0,00'
+TARIFAS_PDE_GENERAL = [
+    'Buena - $ 280.000,00 + $ 28.000,00',
+    'Buena - $ 240.000,00 + $ 24.000,00',
+    CORTESIA,
+    CORTESIA,
+    'Buena - $ 0,00 + $ 0,00',
+]
+TARIFAS_PDE_VIP = ['Buena - $ 340.000,00 + $ 34.000,00', CORTESIA, 'Buena - $ 0,00 + $ 0,00']
+
+
+class TestTarifasIdenticas(unittest.TestCase):
+    """v1.1.7: toda cortesía en General fallaba con "es ambigua … Poné el valor
+    completo", aunque el valor ya estuviera completo."""
+
+    def test_sin_decir_cual_es_la_primera_con_aviso(self):
+        for valor in [CORTESIA, f'Cortesía - ${NBSP}0,00 + ${NBSP}0,00', 'Cortesía', 'cortesia - $0']:
+            t = resolver_tarifa(valor, TARIFAS_PDE_GENERAL)
+            self.assertEqual((t.indice, t.iguales, t.posicion), (2, 2, None), repr(valor))
+            self.assertIn("2 tarifas iguales 'Cortesía - $ 0,00 + $ 0,00'", t.aviso)
+            self.assertIn('se usó la 1.ª', t.aviso)
+            self.assertIn('#2', t.aviso)
+            self.assertEqual(elegir_tarifa(valor, TARIFAS_PDE_GENERAL), 2)
+
+    def test_la_planilla_elige_con_numeral(self):
+        for valor, indice in [(CORTESIA + ' #2', 3), (CORTESIA + '#2', 3), ('Cortesía #2', 3),
+                              (CORTESIA + f'{NBSP}# 2 ', 3), (CORTESIA + ' #1', 2), ('cortesia #1', 2)]:
+            t = resolver_tarifa(valor, TARIFAS_PDE_GENERAL)
+            self.assertEqual(t.indice, indice, repr(valor))
+            self.assertEqual(t.iguales, 2)
+            self.assertIsNone(t.aviso, "la eligió la planilla: sin aviso")
+
+    def test_numeral_fuera_de_rango(self):
+        for valor in [CORTESIA + ' #3', CORTESIA + ' #0']:
+            with self.assertRaises(SeleccionError, msg=valor) as ctx:
+                resolver_tarifa(valor, TARIFAS_PDE_GENERAL)
+            self.assertIn('hay 2', str(ctx.exception))
+        # En Vip Buena hay una sola Cortesía: la #2 no existe, la #1 sí
+        with self.assertRaises(SeleccionError) as ctx:
+            resolver_tarifa(CORTESIA + ' #2', TARIFAS_PDE_VIP)
+        self.assertIn('no existe la #2', str(ctx.exception))
+        self.assertEqual(resolver_tarifa(CORTESIA + ' #1', TARIFAS_PDE_VIP).indice, 1)
+
+    def test_una_sola_no_avisa(self):
+        t = resolver_tarifa(CORTESIA, TARIFAS_PDE_VIP)
+        self.assertEqual((t.indice, t.iguales, t.posicion, t.aviso), (1, 1, None, None))
+        t = resolver_tarifa('Buena - $ 0,00 + $ 0,00', TARIFAS_PDE_GENERAL)
+        self.assertEqual((t.indice, t.iguales, t.aviso), (4, 1, None))
+
+    def test_el_numeral_no_elige_entre_precios_distintos(self):
+        # "Buena" son tres tarifas de distinto precio: ni sola ni con #N.
+        for valor in ['Buena', 'Buena #1', 'Buena #2']:
+            for tarifas in (TARIFAS_PDE_GENERAL, TARIFAS_PDE_VIP, TARIFAS_BA):
+                with self.assertRaises(SeleccionError, msg=valor) as ctx:
+                    resolver_tarifa(valor, tarifas)
+                self.assertIn('ambigua', str(ctx.exception))
+
+    def test_identicas_mezcladas_con_otra_de_distinto_precio(self):
+        tarifas = ['Buena - $ 100,00 + $ 10,00', 'Buena - $ 0,00 + $ 0,00', 'Buena - $ 0,00 + $ 0,00']
+        with self.assertRaises(SeleccionError):
+            resolver_tarifa('Buena', tarifas)               # tres, no todas iguales
+        self.assertEqual(resolver_tarifa('Buena - $0', tarifas).indice, 1)    # las dos de $0: la 1.ª
+        self.assertEqual(resolver_tarifa('Buena - $0 #2', tarifas).indice, 2)
+        self.assertEqual(resolver_tarifa('Buena - $ 100,00', tarifas).indice, 0)
+
+    def test_una_tarifa_que_de_verdad_termina_en_numeral(self):
+        # Si el POS tiene una tarifa llamada así, el texto entero gana.
+        tarifas = ['Mesa #2 - $ 0,00 + $ 0,00', 'Mesa #1 - $ 0,00 + $ 0,00', 'Pack #2']
+        self.assertEqual(resolver_tarifa('Mesa #2', tarifas).indice, 0)
+        self.assertEqual(resolver_tarifa('Pack #2', tarifas).indice, 2)
+
+    def test_inexistente_con_numeral(self):
+        with self.assertRaises(SeleccionError) as ctx:
+            resolver_tarifa('Invitación #2', TARIFAS_PDE_GENERAL)
+        self.assertIn('no existe', str(ctx.exception))
 
 
 class TestNormalizar(unittest.TestCase):

@@ -15,10 +15,15 @@ Reglas, en orden:
 3. Si no hay exacta, se acepta UNA sola candidata. Si hay cero o varias, no se
    adivina: se devuelve un error con las opciones válidas. Nunca se cae en
    "la primera opción", porque eso emite en el sector o la tarifa equivocada.
+4. Única excepción: tarifas IDÉNTICAS (mismo nombre, precio y cargo; el POS
+   las muestra con el mismo texto). Ahí no hay nada que la planilla pueda
+   completar: se usa la primera CON AVISO, o la que la planilla pida con "#N"
+   al final del Valor. Ver resolver_tarifa.
 """
 
 import re
 import unicodedata
+from collections import namedtuple
 from datetime import datetime
 
 # ---------------------------------------------------------------------------
@@ -233,14 +238,45 @@ def partir_tarifa(texto):
     return m.group('nombre').strip(), _monto(m.group('precio')), _monto(m.group('cargo'))
 
 
-def elegir_tarifa(valor_sheet, opciones):
-    """Índice en `opciones` de la tarifa que pide la planilla.
+# "Cortesía - $ 0,00 + $ 0,00 #2": la segunda de varias tarifas IDÉNTICAS
+_POSICION = re.compile(r'^(?P<base>.*\S)\s*#\s*(?P<n>\d+)$')
+
+# indice: la opción elegida. iguales: cuántas opciones del sector tienen ese
+# mismo texto (1 = lo normal). posicion: la que pidió la planilla con "#N", o
+# None. aviso: texto para el log y para "Resultado" cuando se eligió la primera
+# de varias idénticas sin que la planilla dijera cuál.
+TarifaElegida = namedtuple('TarifaElegida', 'indice iguales posicion aviso')
+
+
+def _candidatas(valor, opciones, normalizadas):
+    """Índices de las tarifas que coinciden con `valor`: las de texto igual;
+    si no hay, las de mismo nombre y montos; sin montos, las de mismo nombre."""
+    buscado = normalizar(valor)
+    exactas = [i for i, o in enumerate(normalizadas) if o == buscado]
+    if exactas:
+        return exactas
+    nombre, precio, cargo = partir_tarifa(valor)
+    partes = [partir_tarifa(o) for o in opciones]
+    mismo_nombre = [i for i, p in enumerate(partes) if p[0] == nombre]
+    if precio is None:
+        return mismo_nombre
+    return [i for i in mismo_nombre
+            if partes[i][1] == precio and (cargo is None or partes[i][2] == cargo)]
+
+
+def resolver_tarifa(valor_sheet, opciones):
+    """Qué tarifa de `opciones` pide la planilla (TarifaElegida).
 
     1. Exacta normalizada.
     2. Mismo nombre y mismos montos (tolera "$0", "0,00", "$ 0,00").
     3. Solo nombre (p. ej. "Cortesía"): vale si hay UNA tarifa con ese nombre.
-       Si hay varias (p. ej. "Buena" paga y "Buena" $0) no se elige ninguna:
-       elegir la paga en un lote de cortesías emite una entrada cobrada.
+       Si hay varias DISTINTAS (p. ej. "Buena" paga y "Buena" $0) no se elige
+       ninguna: elegir la paga en un lote de cortesías emite una entrada cobrada.
+    4. Si las que coinciden son IDÉNTICAS (mismo nombre, precio y cargo: el POS
+       las muestra con el mismo texto y nada en la página las distingue salvo
+       el orden), se usa la primera y se devuelve un aviso. La planilla puede
+       decir cuál terminando el Valor con "#N": "Cortesía - $ 0,00 + $ 0,00 #2".
+       "#N" no sirve para elegir entre tarifas de distinto precio.
     """
     buscado = normalizar(valor_sheet)
     if not buscado:
@@ -249,29 +285,41 @@ def elegir_tarifa(valor_sheet, opciones):
         raise SeleccionError("el sector elegido no tiene tarifas en el POS")
     normalizadas = [normalizar(o) for o in opciones]
 
-    exactas = [i for i, o in enumerate(normalizadas) if o == buscado]
-    if len(exactas) == 1:
-        return exactas[0]
-
-    nombre, precio, cargo = partir_tarifa(valor_sheet)
-    partes = [partir_tarifa(o) for o in opciones]
-    mismo_nombre = [i for i, p in enumerate(partes) if p[0] == nombre]
-
-    if precio is not None:
-        candidatas = [i for i in mismo_nombre
-                      if partes[i][1] == precio and (cargo is None or partes[i][2] == cargo)]
-    else:
-        candidatas = mismo_nombre
-
-    if len(candidatas) == 1:
-        return candidatas[0]
+    posicion = None
+    candidatas = _candidatas(valor_sheet, opciones, normalizadas)
+    if not candidatas:
+        m = _POSICION.match(str(valor_sheet).translate(_INVISIBLES).strip())
+        if m:
+            posicion = int(m.group('n'))
+            candidatas = _candidatas(m.group('base'), opciones, normalizadas)
     if not candidatas:
         raise SeleccionError(
             f"Tarifa '{valor_sheet}' no existe en este sector. "
             f"Opciones: {' | '.join(opciones)}")
-    raise SeleccionError(
-        f"Tarifa '{valor_sheet}' es ambigua: "
-        f"{' | '.join(opciones[i] for i in candidatas)}. Poné el valor completo")
+
+    if len({normalizadas[i] for i in candidatas}) > 1:
+        raise SeleccionError(
+            f"Tarifa '{valor_sheet}' es ambigua: "
+            f"{' | '.join(opciones[i] for i in candidatas)}. Poné el valor completo")
+
+    iguales = len(candidatas)
+    texto = opciones[candidatas[0]]
+    if posicion is not None:
+        if not 1 <= posicion <= iguales:
+            raise SeleccionError(
+                f"Tarifa '{valor_sheet}': en este sector hay {iguales} con el texto "
+                f"'{texto}', no existe la #{posicion}")
+        return TarifaElegida(candidatas[posicion - 1], iguales, posicion, None)
+    if iguales == 1:
+        return TarifaElegida(candidatas[0], 1, None, None)
+    aviso = (f"Aviso: el POS tiene {iguales} tarifas iguales '{texto}' en este sector "
+             f"y se usó la 1.ª. Para usar otra, terminá el Valor con #2")
+    return TarifaElegida(candidatas[0], iguales, None, aviso)
+
+
+def elegir_tarifa(valor_sheet, opciones):
+    """Índice en `opciones` de la tarifa que pide la planilla (ver resolver_tarifa)."""
+    return resolver_tarifa(valor_sheet, opciones).indice
 
 
 def elegir_exacta(valor_sheet, opciones, nombre):

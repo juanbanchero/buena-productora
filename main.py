@@ -115,6 +115,10 @@ class TicketAutomation:
         self.headless_mode = headless_mode  # Configuración para producción
         self.ultimo_error = None  # Motivo legible de la última fila fallida
         self.fallo_de_pagina = False  # La última fila falló por PaginaInesperada
+        self.aviso_fila = None  # Aviso de la fila emitida, para sumar a 'Resultado'
+        # (sector, tarifa) -> cuántas tarifas con ese mismo texto mostró el POS
+        # la primera vez en este lote. Ver _seleccionar_sector_y_tarifa.
+        self.tarifas_iguales_vistas = {}
         self.diagnosticos_guardados = 0
         
     def setup_driver(self):
@@ -382,8 +386,14 @@ class TicketAutomation:
                     if not puesta:
                         self._abrir_tarifa()
                         _, tarifas = self._leer_opciones(seleccion.XPATH_OPCION_TARIFA, timeout=3)
-                    for valor in map(limpio, [puesta] + tarifas):
-                        if valor and valor not in options['valores']:
+                    # Tarifas idénticas dentro del sector: la segunda va como
+                    # "… #2" (así se la pide desde la planilla).
+                    veces = {}
+                    for valor in filter(None, map(limpio, [puesta] + tarifas)):
+                        veces[valor] = veces.get(valor, 0) + 1
+                        if veces[valor] > 1:
+                            valor = f"{valor} #{veces[valor]}"
+                        if valor not in options['valores']:
                             options['valores'].append(valor)
                     self._cerrar_desplegables()
                     time.sleep(0.3)
@@ -1195,9 +1205,27 @@ class TicketAutomation:
         try:
             self.log(f"  Opciones de Tarifa: {textos}")
             try:
-                idx = seleccion.elegir_tarifa(valor, textos)
+                tarifa = seleccion.resolver_tarifa(valor, textos)
             except seleccion.SeleccionError as e:
                 return self._fallar_fila(f"Error - {e}")
+            idx = tarifa.indice
+            # Tarifas idénticas (mismo texto): solo el orden las distingue. Si
+            # en este lote el POS mostraba otra cantidad de iguales, la lista
+            # cambió (p. ej. se agotó una) y "la primera" ya es otra tarifa:
+            # no se sigue emitiendo con otra sin que alguien lo vea.
+            clave = (seleccion.normalizar(elegido), seleccion.normalizar(textos[idx]))
+            antes = self.tarifas_iguales_vistas.setdefault(clave, tarifa.iguales)
+            if antes != tarifa.iguales:
+                return self._fallar_fila(
+                    f"Error - En este lote el POS mostraba {antes} tarifas '{textos[idx]}' en "
+                    f"{elegido} y ahora muestra {tarifa.iguales}: cambió la lista (¿se agotó "
+                    f"una?). Revisá el POS y volvé a iniciar el proceso para seguir")
+            cual = ''
+            if tarifa.iguales > 1:
+                cual = f" (la #{tarifa.posicion or 1} de {tarifa.iguales} iguales)"
+            if tarifa.aviso:
+                self.aviso_fila = tarifa.aviso
+                self.log(f"  ⚠ {tarifa.aviso}")
             self._click_completo(opciones[idx])
 
             # Confirmar que el POS quedó con esa tarifa (y no vacío o con otra)
@@ -1215,7 +1243,7 @@ class TicketAutomation:
                         f"Error - Se pidió tarifa '{textos[idx]}' y el POS quedó en '{mostrado}'",
                         pagina_inesperada='Tarifa')
                 time.sleep(0.2)
-            self.log(f"  ✓ Tarifa seleccionada: {textos[idx]}")
+            self.log(f"  ✓ Tarifa seleccionada: {textos[idx]}{cual}")
         except Exception as e:
             return self._fallar_fila(f"Error - No se pudo seleccionar tarifa: {str(e)[:80]}",
                                      pagina_inesperada='Tarifa')
@@ -1709,6 +1737,11 @@ class TicketAutomation:
             self.log(f"Error capturando ticket: {str(e)}")
             return None
     
+    def _resultado_ok(self):
+        """Lo que va a 'Resultado' en una fila emitida: 'Procesado', más el
+        aviso si para emitirla hubo que elegir entre tarifas idénticas."""
+        return f"Procesado - {self.aviso_fila}" if self.aviso_fila else 'Procesado'
+
     def process_nominadas(self, worksheet_name="Nominadas"):
         """Procesa todos los tickets nominados"""
         try:
@@ -1729,6 +1762,7 @@ class TicketAutomation:
             errors = 0
             skipped = 0
             fallos_de_pagina = 0
+            self.tarifas_iguales_vistas = {}  # lote nuevo: se vuelve a mirar el POS
             
             for idx, row in enumerate(records, start=2):
                 try:
@@ -1748,6 +1782,7 @@ class TicketAutomation:
                     # Emitir ticket
                     self.ultimo_error = None
                     self.fallo_de_pagina = False
+                    self.aviso_fila = None
                     ticket_number = self.emitir_ticket_completo(row, idx)
 
                     if ticket_number == "ERROR_DNI_DUPLICADO":
@@ -1757,7 +1792,8 @@ class TicketAutomation:
                         self.log(f"⚠️ DNI duplicado registrado - continuando con siguiente ticket")
                     elif ticket_number:
                         # Actualizar el sheet con éxito
-                        worksheet.update_cell(idx, resultado_col, 'Procesado')  # Estado en Resultado
+                        # Estado en Resultado (con el aviso de la fila, si hubo)
+                        worksheet.update_cell(idx, resultado_col, self._resultado_ok())
                         worksheet.update_cell(idx, codigo_col, ticket_number)   # Número en Código
                         processed += 1
                         self.log(f"✓ Ticket emitido y actualizado en Sheet: {ticket_number}")
@@ -1824,6 +1860,7 @@ class TicketAutomation:
             errors = 0
             skipped = 0
             fallos_de_pagina = 0
+            self.tarifas_iguales_vistas = {}  # lote nuevo: se vuelve a mirar el POS
 
             for idx, row in enumerate(records, start=2):
                 try:
@@ -1849,6 +1886,7 @@ class TicketAutomation:
                     # LLAMAR FUNCIÓN INNOMINADA
                     self.ultimo_error = None
                     self.fallo_de_pagina = False
+                    self.aviso_fila = None
                     ticket_number = self.emitir_ticket_innominado(row, idx)
 
                     if ticket_number == "ERROR_DNI_DUPLICADO":
@@ -1858,7 +1896,8 @@ class TicketAutomation:
                         self.log(f"⚠️ DNI duplicado registrado - continuando con siguiente ticket")
                     elif ticket_number:
                         # Actualizar el sheet con éxito
-                        worksheet.update_cell(idx, resultado_col, 'Procesado')  # Estado en Resultado
+                        # Estado en Resultado (con el aviso de la fila, si hubo)
+                        worksheet.update_cell(idx, resultado_col, self._resultado_ok())
                         worksheet.update_cell(idx, codigo_col, ticket_number)   # Número en Código
                         processed += 1
                         self.log(f"✓ Ticket innominado emitido y actualizado en Sheet: {ticket_number}")

@@ -105,5 +105,38 @@ class TestCorteDeLote(unittest.TestCase):
         self.assertEqual(self.intentos, 3)
 
 
+@unittest.skipIf(FALTA, FALTA)
+class TestAvisoEnResultado(TestCorteDeLote):
+    """El aviso de "se eligió la primera de dos tarifas iguales" queda en la
+    columna Resultado de ESA fila, y no se arrastra a las siguientes."""
+
+    AVISO = "Aviso: el POS tiene 2 tarifas iguales 'Cortesía - $ 0,00 + $ 0,00' en este sector y se usó la 1.ª"
+
+    def emitir_con_aviso_en_las_pares(self, fila, idx):
+        self.intentos += 1
+        if idx % 2 == 0:
+            self.auto.aviso_fila = self.AVISO
+        return f'#{idx}'
+
+    def test_nominadas(self):
+        self.auto.sheet = HojaFalsa(filas(4))   # filas 2 a 5 de la planilla
+        self.auto.emitir_ticket_completo = self.emitir_con_aviso_en_las_pares
+        self.auto.process_nominadas()
+        self.assertEqual(self.resultados(), [
+            f"Procesado - {self.AVISO}", "Procesado", f"Procesado - {self.AVISO}", "Procesado"])
+
+    def test_innominadas(self):
+        self.auto.sheet = HojaFalsa(filas(2))
+        self.auto.emitir_ticket_innominado = self.emitir_con_aviso_en_las_pares
+        self.auto.process_innominadas()
+        self.assertEqual(self.resultados(), [f"Procesado - {self.AVISO}", "Procesado"])
+
+    def test_cada_lote_vuelve_a_mirar_cuantas_tarifas_iguales_hay(self):
+        self.auto.tarifas_iguales_vistas = {('general', 'cortesia - $ 0,00 + $ 0,00'): 2}
+        self.auto.emitir_ticket_completo = lambda fila, idx: f'#{idx}'
+        self.auto.process_nominadas()
+        self.assertEqual(self.auto.tarifas_iguales_vistas, {})
+
+
 if __name__ == '__main__':
     unittest.main()
