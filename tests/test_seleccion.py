@@ -136,6 +136,64 @@ class TestCortesiaCero(unittest.TestCase):
             elegir_tarifa(0, TARIFAS_VIP_STAGE_SELENIUM)
 
 
+# Tarifas de "General" del evento 20028 tal cual las mostró el POS el 1/1/2027
+# (vistas con sesión, en solo lectura): dos se llaman "Buena".
+TARIFAS_BA = [
+    'Buena - $ 185.000,00 + $ 18.500,00',
+    'ENTRADA GENERAL FASE 1 - $ 170.000,00 + $ 17.000,00',
+    'Buena - $ 145.000,00 + $ 14.500,00',
+]
+
+
+class TestDosTarifasConElMismoNombre(unittest.TestCase):
+    """Dos "Buena" con distinto precio: decide el precio, nunca el orden."""
+
+    def _elige(self, valor, opciones=TARIFAS_BA):
+        return opciones[elegir_tarifa(valor, opciones)]
+
+    def test_valor_completo_elige_la_de_ese_precio(self):
+        for tarifa in TARIFAS_BA:
+            self.assertEqual(self._elige(tarifa), tarifa)
+            # Y con el espacio duro que a veces trae el POS después de "$"
+            self.assertEqual(self._elige(tarifa, [t.replace('$ ', f'${NBSP}') for t in TARIFAS_BA]),
+                             tarifa.replace('$ ', f'${NBSP}'))
+
+    def test_nombre_y_precio_sin_cargo(self):
+        self.assertEqual(self._elige('Buena - $ 145.000,00'), TARIFAS_BA[2])
+        self.assertEqual(self._elige('buena - $185.000'), TARIFAS_BA[0])
+        self.assertEqual(self._elige('Buena - 145000'), TARIFAS_BA[2])
+
+    def test_nombre_solo_no_elige_ninguna(self):
+        with self.assertRaises(SeleccionError) as ctx:
+            elegir_tarifa('Buena', TARIFAS_BA)
+        mensaje = str(ctx.exception)
+        self.assertIn('ambigua', mensaje)
+        self.assertIn('185.000,00', mensaje)
+        self.assertIn('145.000,00', mensaje)
+
+    def test_precio_que_no_es_de_ninguna_no_cae_en_la_mas_parecida(self):
+        for valor in ['Buena - $ 150.000,00 + $ 15.000,00',   # precio inexistente
+                      'Buena - $ 185.000,00 + $ 14.500,00',   # precio de una, cargo de la otra
+                      'Buena 185000']:                        # sin el guion: no se interpreta
+            with self.assertRaises(SeleccionError, msg=valor) as ctx:
+                elegir_tarifa(valor, TARIFAS_BA)
+            self.assertIn('no existe', str(ctx.exception))
+
+    def test_la_que_tiene_nombre_unico_se_puede_pedir_por_nombre(self):
+        self.assertEqual(self._elige('Entrada General Fase 1'), TARIFAS_BA[1])
+
+    def test_tarifa_que_el_pos_dejo_elegida_sola(self):
+        # Sector con una sola tarifa: el POS la deja puesta y la ticketera la
+        # compara con la planilla como si fuera la única opción.
+        puesta = ['Buena - $ 250.000,00 + $ 25.000,00']
+        self.assertEqual(elegir_tarifa('Buena - $ 250.000,00 + $ 25.000,00', puesta), 0)
+        self.assertEqual(elegir_tarifa('Buena', puesta), 0)
+        with self.assertRaises(SeleccionError):
+            elegir_tarifa('Cortesía - $ 0,00 + $ 0,00', puesta)
+        with self.assertRaises(SeleccionError):
+            elegir_tarifa('Buena - $ 185.000,00 + $ 18.500,00', puesta)
+
+
 class TestNormalizar(unittest.TestCase):
     def test_nbsp_y_espacios(self):
         self.assertEqual(normalizar(VALOR_NOMINADAS), normalizar(VALOR_INNOMINADAS))

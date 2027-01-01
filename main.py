@@ -374,9 +374,15 @@ class TicketAutomation:
                 self._click_completo(opciones[i])
                 time.sleep(1)
                 try:
-                    self._abrir_tarifa()
-                    _, tarifas = self._leer_opciones(seleccion.XPATH_OPCION_TARIFA, timeout=3)
-                    for valor in map(limpio, tarifas):
+                    self._esperar_tarifa()
+                    # Sector con una sola tarifa: el POS la deja elegida y no
+                    # la muestra en la lista. Va igual al template.
+                    puesta = limpio(self._tarifa_mostrada() or '')
+                    tarifas = []
+                    if not puesta:
+                        self._abrir_tarifa()
+                        _, tarifas = self._leer_opciones(seleccion.XPATH_OPCION_TARIFA, timeout=3)
+                    for valor in map(limpio, [puesta] + tarifas):
                         if valor and valor not in options['valores']:
                             options['valores'].append(valor)
                     self._cerrar_desplegables()
@@ -1109,6 +1115,31 @@ class TicketAutomation:
                 if intento == 2:
                     raise
 
+    def _esperar_tarifa(self):
+        """Espera a que el combobox de tarifa esté habilitado (lo está recién
+        cuando hay sector). TimeoutException si no."""
+        return WebDriverWait(self.driver, 5).until(
+            EC.element_to_be_clickable((By.XPATH, seleccion.XPATH_BOTON_TARIFA)))
+
+    def _aceptar_tarifa_puesta(self, valor, puesta):
+        """La tarifa que el POS dejó elegida sola (la única del sector) vale
+        solo si es la que pide la fila. Si la planilla pide otra, la fila
+        falla: nunca se emite "con la que quedó"."""
+        self.log(f"  El POS ya dejó elegida la única tarifa del sector: {puesta}")
+        try:
+            seleccion.elegir_tarifa(valor, [puesta])
+        except seleccion.SeleccionError as e:
+            return self._fallar_fila(f"Error - {e}")
+        # Se vuelve a leer: tiene que seguir puesta (p. ej. después de cerrar
+        # la lista que se abrió para mirarla).
+        mostrado = (self._tarifa_mostrada() or '').strip()
+        if seleccion.normalizar(mostrado) != seleccion.normalizar(puesta):
+            return self._fallar_fila(
+                f"Error - El POS tenía elegida la tarifa '{puesta}' y quedó en '{mostrado}'",
+                pagina_inesperada='Tarifa')
+        self.log(f"  ✓ Tarifa seleccionada: {puesta} (el POS ya la dejó elegida)")
+        return True
+
     def _tarifa_mostrada(self):
         """Lo que muestra el combobox de tarifa: el valor del input que está
         junto a su botón (no "el primer combobox de la página", que podría ser
@@ -1140,12 +1171,28 @@ class TicketAutomation:
         # PASO 3: Tarifa
         self.log(f"3. Seleccionando tarifa: {valor}")
         try:
-            self._abrir_tarifa()
+            self._esperar_tarifa()
+            # Sector con una sola tarifa: el POS ya la dejó elegida y la saca
+            # de la lista (que queda en "No results").
+            puesta = (self._tarifa_mostrada() or '').strip()
+            opciones, textos = [], []
+            if not puesta:
+                self._abrir_tarifa()
+                opciones, textos = self._leer_opciones(seleccion.XPATH_OPCION_TARIFA, timeout=3)
+                if not opciones:
+                    # Lista vacía: o el sector no tiene tarifas, o el POS tardó
+                    # en mostrar la que dejó elegida.
+                    puesta = (self._tarifa_mostrada() or '').strip()
+                    self._cerrar_desplegables()
         except TimeoutException:
             return self._fallar_fila("Error - No se encontró el selector de Tarifa",
                                      pagina_inesperada='Tarifa')
+        except Exception as e:
+            return self._fallar_fila(f"Error - No se pudo seleccionar tarifa: {str(e)[:80]}",
+                                     pagina_inesperada='Tarifa')
+        if puesta:
+            return self._aceptar_tarifa_puesta(valor, puesta)
         try:
-            opciones, textos = self._leer_opciones(seleccion.XPATH_OPCION_TARIFA, timeout=3)
             self.log(f"  Opciones de Tarifa: {textos}")
             try:
                 idx = seleccion.elegir_tarifa(valor, textos)

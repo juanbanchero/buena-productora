@@ -210,6 +210,137 @@ class TestFlujoConPosNuevo(ConChrome):
             'Buena - $ 120.000,00 + $ 12.000,00', 'Buena - $ 0,00 + $ 0,00'])
 
 
+class TestEventosReales(ConChrome):
+    """Lo que se vio el 1/1/2027 en la pantalla de venta real, con sesión y en
+    solo lectura (?evento=ba es el 20028, ?evento=pde el 20200), y lo que hace
+    el POS cuando algo tiene una sola opción: lo deja elegido."""
+
+    BA = {'Función': '27/2/2027, 4:00 p.m.', 'Sector': 'General'}
+    PDE = {'Función': '5/1/2027, 7:00 p.m.'}
+    VIP_UNICA = 'Buena - $ 250.000,00 + $ 25.000,00'
+
+    def emitir_hasta_tarifa(self, fila):
+        return (self.auto._seleccionar_funcion(fila)
+                and self.auto._seleccionar_sector_y_tarifa(fila))
+
+    def test_ba_arranca_con_funcion_y_sector_elegidos(self):
+        self.abrir(evento='ba')
+        self.assertEqual(self.estado()['show'], '27/2/2027, 4:00 p.m.')
+        self.assertEqual(self.estado()['sector'], 'General')
+        self.assertIsNone(self.estado()['rate'])
+
+    def test_ba_dos_tarifas_buena_elige_la_del_precio_de_la_planilla(self):
+        for valor in ('Buena - $ 185.000,00 + $ 18.500,00',
+                      'Buena - $ 145.000,00 + $ 14.500,00'):
+            self.abrir(evento='ba')
+            self.assertTrue(self.emitir_hasta_tarifa(dict(self.BA, Valor=valor)), self.log())
+            self.assertEqual(self.estado()['sector'], 'General')
+            self.assertEqual(self.estado()['rate'], valor)
+
+    def test_ba_buena_sin_precio_no_elige_ninguna(self):
+        self.abrir(evento='ba')
+        self.assertFalse(self.emitir_hasta_tarifa(dict(self.BA, Valor='Buena')))
+        self.assertIn("ambigua", self.auto.ultimo_error)
+        self.assertIn("185.000,00", self.auto.ultimo_error)
+        self.assertIn("145.000,00", self.auto.ultimo_error)
+        self.assertIsNone(self.estado()['rate'])
+
+    def test_pde_sector_vacio_y_tarifa_deshabilitada_hasta_elegirlo(self):
+        self.abrir(evento='pde')
+        sector = self.driver.find_element(By.ID, 'items.0.sector')
+        self.assertEqual(sector.get_attribute('textContent'), '\u200c')
+        self.assertFalse(self.driver.find_element(
+            By.XPATH, seleccion.XPATH_BOTON_TARIFA).is_enabled())
+        fila = dict(self.PDE, Sector='General', Valor='Cortesía - $ 0,00 + $ 0,00')
+        self.assertTrue(self.emitir_hasta_tarifa(fila), self.log())
+        self.assertEqual(self.estado()['show'], '5/1/2027, 7:00 p.m.')
+        self.assertEqual(self.estado()['sector'], 'General')
+        self.assertEqual(self.estado()['rate'], 'Cortesía - $ 0,00 + $ 0,00')
+
+    def test_sector_con_una_sola_tarifa_el_pos_ya_la_dejo_elegida(self):
+        # El POS la elige solo y la saca de la lista ("No results"): v1.1.6
+        # fallaba la fila con "el sector elegido no tiene tarifas en el POS".
+        self.abrir(evento='pde')
+        fila = dict(self.PDE, Sector='Vip Buena', Valor=self.VIP_UNICA)
+        self.assertTrue(self.emitir_hasta_tarifa(fila), self.log())
+        self.assertEqual(self.estado()['sector'], 'Vip Buena')
+        self.assertEqual(self.estado()['rate'], self.VIP_UNICA)
+        self.assertIn("ya la dejó elegida", self.log())
+
+    def test_tarifa_unica_pedida_solo_por_nombre(self):
+        self.abrir(evento='pde')
+        fila = dict(self.PDE, Sector='Vip Buena', Valor='Buena')
+        self.assertTrue(self.emitir_hasta_tarifa(fila), self.log())
+        self.assertEqual(self.estado()['rate'], self.VIP_UNICA)
+
+    def test_tarifa_unica_que_no_es_la_de_la_planilla_falla_la_fila(self):
+        # Nunca se emite "con la que dejó el POS" si la planilla pide otra.
+        self.abrir(evento='pde')
+        fila = dict(self.PDE, Sector='Vip Buena', Valor='Cortesía - $ 0,00 + $ 0,00')
+        self.assertFalse(self.emitir_hasta_tarifa(fila))
+        self.assertIn("no existe en este sector", self.auto.ultimo_error)
+        self.assertIn(self.VIP_UNICA, self.auto.ultimo_error)
+        self.assertFalse(self.auto.fallo_de_pagina)  # es la fila, no el POS
+
+    def test_tarifa_unica_aunque_el_pos_tarde_en_mostrarla(self):
+        # Si al mirar el campo todavía está vacío, se abre la lista, que no
+        # trae opciones, y se vuelve a mirar el campo.
+        self.abrir(evento='pde')
+        real = self.auto._tarifa_mostrada
+        lecturas = []
+
+        def tarda():
+            lecturas.append(1)
+            return '' if len(lecturas) == 1 else real()
+        self.auto._tarifa_mostrada = tarda
+        fila = dict(self.PDE, Sector='Vip Buena', Valor=self.VIP_UNICA)
+        self.assertTrue(self.emitir_hasta_tarifa(fila), self.log())
+        self.assertEqual(self.estado()['rate'], self.VIP_UNICA)
+        # La lista no quedó abierta tapando el formulario
+        self.driver.implicitly_wait(0)
+        try:
+            self.assertEqual(self.driver.find_elements(
+                By.XPATH, "//*[contains(@id, 'headlessui-combobox-options-')]"), [])
+        finally:
+            self.driver.implicitly_wait(5)
+
+    def test_evento_con_una_funcion_un_sector_y_una_tarifa(self):
+        self.abrir(evento='unico')
+        fila = dict(self.PDE, Sector='General', Valor='Cortesía - $ 0,00 + $ 0,00')
+        self.assertTrue(self.emitir_hasta_tarifa(fila), self.log())
+        self.assertEqual(self.estado()['sector'], 'General')
+        self.assertEqual(self.estado()['rate'], 'Cortesía - $ 0,00 + $ 0,00')
+        continuar = self.driver.find_element(
+            By.XPATH, "//button[@type='submit' and contains(., 'Continuar')]")
+        self.assertTrue(continuar.is_enabled())
+
+    def test_sector_sin_tarifas_sigue_fallando(self):
+        self.abrir()
+        fila = dict(FILA, Sector='Mesas Vip Buena')
+        self.assertFalse(self.emitir_hasta_tarifa(fila))
+        self.assertIn("no tiene tarifas", self.auto.ultimo_error)
+
+    def test_template_incluye_la_tarifa_unica_de_un_sector(self):
+        self.abrir(evento='pde')
+        opciones = self.auto.extract_event_options()
+        self.assertIsNotNone(opciones, self.log())
+        self.assertEqual(opciones['funciones'], ['5/1/2027, 7:00 p.m.'])
+        self.assertEqual(opciones['sectores'], ['General', 'Vip Buena'])
+        self.assertEqual(opciones['valores'], [
+            'Buena - $ 150.000,00 + $ 15.000,00', 'Cortesía - $ 0,00 + $ 0,00',
+            self.VIP_UNICA])
+
+    def test_template_de_ba_trae_las_dos_buena_con_su_precio(self):
+        self.abrir(evento='ba')
+        opciones = self.auto.extract_event_options()
+        self.assertIsNotNone(opciones, self.log())
+        self.assertEqual(opciones['sectores'], ['General'])
+        self.assertEqual(opciones['valores'], [
+            'Buena - $ 185.000,00 + $ 18.500,00',
+            'ENTRADA GENERAL FASE 1 - $ 170.000,00 + $ 17.000,00',
+            'Buena - $ 145.000,00 + $ 14.500,00'])
+
+
 class TestCantidadInnominados(ConChrome):
     def test_v115_mostraba_el_numero_pero_la_cantidad_real_seguia_en_1(self):
         self.abrir()
