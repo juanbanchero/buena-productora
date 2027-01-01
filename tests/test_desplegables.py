@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from seleccion import (  # noqa: E402
     CAMPO_FUNCION, CAMPO_SECTOR, CAMPO_TIPO_DOCUMENTO, SeleccionError,
-    elegir_exacta, elegir_funcion, fechas_coinciden, normalizar_fecha,
+    elegir_exacta, elegir_funcion, fechas_coinciden, normalizar, normalizar_fecha,
     ubicar_desplegable)
 
 NNBSP, NBSP = '\u202f', '\u00a0'
@@ -81,6 +81,24 @@ class TestFuncion(unittest.TestCase):
         # "p.m." de la planilla vs "p. m." con espacio angosto y duro del POS
         self.assertTrue(fechas_coinciden(FUNCION_PLANILLA, FUNCION_CHROME))
         self.assertEqual(elegir_funcion(FUNCION_PLANILLA, FUNCIONES_POS), 0)
+
+    def test_funcion_en_ascii_puro_como_se_vio_en_el_pos(self):
+        # 1/1/2027, con sesión: el POS mostró "5/1/2027, 7:00 p.m." sin espacio
+        # angosto ni duro (evento 20200) y "27/2/2027, 4:00 p.m." (20028).
+        self.assertEqual(elegir_funcion('5/1/2027, 7:00 p.m.', ['5/1/2027, 7:00 p.m.']), 0)
+        self.assertEqual(elegir_funcion('27/2/2027, 4:00 p.m.', ['27/2/2027, 4:00 p.m.']), 0)
+        self.assertEqual(normalizar_fecha('5/1/2027, 7:00 p.m.'), '01/05/2027, 7:00 PM')
+        self.assertEqual(normalizar_fecha('27/2/2027, 4:00 p.m.'), '02/27/2027, 4:00 PM')
+        # La misma función escrita de otra forma en la planilla
+        for texto in ['5/1/2027, 7:00 p. m.', '5/1/2027, 19:00', '05/01/2027, 7:00 PM', FUNCION_CHROME]:
+            self.assertTrue(fechas_coinciden(texto, '5/1/2027, 7:00 p.m.'), repr(texto))
+        # Otra función no entra
+        with self.assertRaises(SeleccionError):
+            elegir_funcion('27/2/2027, 4:00 p.m.', ['5/1/2027, 7:00 p.m.'])
+
+    def test_sector_vacio_del_pos_es_un_caracter_invisible(self):
+        # El botón de un desplegable sin elegir muestra U+200C: vale como vacío
+        self.assertEqual(normalizar('\u200c'), '')
 
     def test_formas_de_escribir_la_misma_hora(self):
         for texto in ['5/1/2027, 7:00 p. m.', '5/1/2027, 7:00 PM', '5/1/2027, 7:00pm',
