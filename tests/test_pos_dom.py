@@ -143,7 +143,7 @@ class TestFlujoConPosNuevo(ConChrome):
         self.assertTrue(continuar.is_enabled())
         self.assertEqual(self.estado()['clicksContinuar'], 0)  # el test no avanza
 
-    def test_las_dos_filas_del_log_de_santi(self):
+    def test_las_dos_filas_del_log_del_error(self):
         for sector in ('General', 'Vip Buena'):
             self.abrir()
             fila = dict(FILA, Sector=sector)
