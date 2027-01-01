@@ -35,7 +35,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
-from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.common.exceptions import (TimeoutException, NoSuchElementException,
+                                        StaleElementReferenceException)
 from webdriver_manager.chrome import ChromeDriverManager
 import gspread
 from google.oauth2.service_account import Credentials
@@ -89,6 +90,12 @@ if sys.platform == 'win32':
                 except (AttributeError, OSError):
                     pass
 
+class PaginaInesperada(Exception):
+    """La página de venta no tiene lo que la ticketera espera encontrar (falta
+    un desplegable, no abre, está deshabilitado). No es un error de la fila:
+    es el POS, y le va a pasar igual a todas las filas."""
+
+
 class TicketAutomation:
     def __init__(self, headless_mode=True):
         self.driver = None
@@ -107,6 +114,8 @@ class TicketAutomation:
         self.current_row = None
         self.headless_mode = headless_mode  # Configuración para producción
         self.ultimo_error = None  # Motivo legible de la última fila fallida
+        self.fallo_de_pagina = False  # La última fila falló por PaginaInesperada
+        self.diagnosticos_guardados = 0
         
     def setup_driver(self):
         """Configura el driver de Chrome con optimizaciones de performance"""
@@ -294,23 +303,28 @@ class TicketAutomation:
             return False
 
     def _navigate_to_sale_page(self):
-        """Navigate back to the sale page for the current event.
+        """Abre la página de emisión del evento elegido y espera el formulario.
 
-        Returns True if navigation succeeded, False if no event is selected
-        or navigation failed.
+        Devuelve True si el formulario (sus desplegables) apareció; False si no
+        hay evento, la navegación falló o la página no mostró el formulario.
         """
         if not self.selected_event:
             self.log("⚠ No hay evento seleccionado para navegar")
             return False
         try:
             self.driver.get(f"https://pos.buenalive.com/events/{self.selected_event['id']}/sale")
-            WebDriverWait(self.driver, 10).until(
-                EC.presence_of_element_located((By.XPATH,
-                    "//button[contains(@id, 'headlessui-listbox-button')] | //input | //form"))
-            )
-            return True
         except Exception as e:
-            self.log(f"⚠ Error navegando a página de emisión: {e}")
+            self.log(f"⚠ Error navegando a página de emisión: {str(e)[:120]}")
+            return False
+        try:
+            WebDriverWait(self.driver, 10).until(
+                EC.presence_of_element_located((By.XPATH, seleccion.XPATH_BOTON_DESPLEGABLE)))
+            return True
+        except TimeoutException:
+            self.log("⚠ La página de emisión no mostró el formulario (ningún desplegable a los 10 s)")
+            return False
+        except Exception as e:
+            self.log(f"⚠ Error esperando la página de emisión: {str(e)[:120]}")
             return False
 
     def extract_event_options(self):
@@ -332,141 +346,44 @@ class TicketAutomation:
             'tipos_documento': ['DNI', 'CI', 'Pasaporte', 'Otro'],
         }
 
+        def limpio(texto):
+            # Espacios duros/angostos del POS -> espacio común: es lo que va a la planilla
+            return re.sub(r'\s+', ' ', texto).strip()
+
         try:
             self.log("Extrayendo opciones del evento...")
 
-            # Wait for the page to have at least one listbox button
-            WebDriverWait(self.driver, 10).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, "button[id*='headlessui-listbox-button']"))
-            )
-
-            # --- 1. Funciones: open dropdown, collect texts, select first to unlock Sector ---
-            funcion_buttons = self.driver.find_elements(By.CSS_SELECTOR,
-                "button[id*='headlessui-listbox-button']")
-            if not funcion_buttons:
-                self.log("  ✗ No se encontraron dropdowns de función")
-                return options
-
-            self.driver.execute_script("arguments[0].click();", funcion_buttons[0])
-            time.sleep(0.8)
-
-            funcion_opts = self.driver.find_elements(By.CSS_SELECTOR,
-                "li[id*='headlessui-listbox-option']")
-            options['funciones'] = [opt.text.strip() for opt in funcion_opts if opt.text.strip()]
+            # --- 1. Funciones: abrir, leer y elegir la primera (habilita Sector) ---
+            opciones, textos = self._abrir_desplegable('Función', seleccion.CAMPO_FUNCION, timeout=10)
+            options['funciones'] = [limpio(t) for t in textos]
             self.log(f"  Funciones: {options['funciones']}")
-
-            if not funcion_opts:
-                self.driver.execute_script("document.body.click();")
-                time.sleep(0.3)
-                return options
-
-            # Select first función (this enables Sector)
-            self.driver.execute_script("arguments[0].click();", funcion_opts[0])
+            self._click_completo(opciones[0])
             time.sleep(1)
 
-            # --- 2. Sectores: wait for enabled, open, collect, select first to unlock Tarifa ---
-            sector_buttons = self.driver.find_elements(By.CSS_SELECTOR,
-                "button[id*='headlessui-listbox-button']")
-            if len(sector_buttons) > 1:
-                sector_btn = sector_buttons[1]
-                # Wait up to 3s for sector to become enabled
-                for _ in range(10):
-                    if not sector_btn.get_attribute('disabled'):
-                        break
+            # --- 2. Sectores, y 3. las tarifas de cada uno (elegir sector habilita Tarifa) ---
+            i = 0
+            while True:
+                opciones, textos = self._abrir_desplegable('Sector', seleccion.CAMPO_SECTOR)
+                if i == 0:
+                    options['sectores'] = [limpio(t) for t in textos]
+                    self.log(f"  Sectores: {options['sectores']}")
+                if i >= len(opciones):
+                    self._cerrar_desplegables()
+                    break
+                sector_name = limpio(textos[i])
+                self._click_completo(opciones[i])
+                time.sleep(1)
+                try:
+                    self._abrir_tarifa()
+                    _, tarifas = self._leer_opciones(seleccion.XPATH_OPCION_TARIFA, timeout=3)
+                    for valor in map(limpio, tarifas):
+                        if valor and valor not in options['valores']:
+                            options['valores'].append(valor)
+                    self._cerrar_desplegables()
                     time.sleep(0.3)
-                    sector_buttons = self.driver.find_elements(By.CSS_SELECTOR,
-                        "button[id*='headlessui-listbox-button']")
-                    if len(sector_buttons) > 1:
-                        sector_btn = sector_buttons[1]
-
-                self.driver.execute_script("arguments[0].click();", sector_btn)
-                time.sleep(0.8)
-
-                sector_opts = self.driver.find_elements(By.CSS_SELECTOR,
-                    "li[id*='headlessui-listbox-option']")
-                options['sectores'] = [opt.text.strip() for opt in sector_opts if opt.text.strip()]
-                self.log(f"  Sectores: {options['sectores']}")
-
-                if sector_opts:
-                    # Select first sector (this enables Tarifa)
-                    self.driver.execute_script("arguments[0].click();", sector_opts[0])
-                    time.sleep(1)
-
-            # --- 3. Tarifas: wait for enabled, open combobox button, collect ---
-            try:
-                tarifa_btn = self.driver.find_element(By.CSS_SELECTOR,
-                    "button[id*='headlessui-combobox-button']")
-                # Wait up to 3s for tarifa to become enabled
-                for _ in range(10):
-                    if not tarifa_btn.get_attribute('disabled'):
-                        break
-                    time.sleep(0.3)
-                    tarifa_btn = self.driver.find_element(By.CSS_SELECTOR,
-                        "button[id*='headlessui-combobox-button']")
-
-                self.driver.execute_script("arguments[0].click();", tarifa_btn)
-                time.sleep(0.8)
-
-                tarifa_opts = self.driver.find_elements(By.CSS_SELECTOR,
-                    "li[id*='headlessui-combobox-option']")
-                options['valores'] = [opt.text.strip() for opt in tarifa_opts if opt.text.strip()]
-
-                # Close tarifa dropdown
-                self.driver.execute_script("document.activeElement.blur(); document.body.click();")
-                time.sleep(0.3)
-            except Exception as e:
-                self.log(f"  Error extrayendo tarifas del primer sector: {e}")
-
-            # --- 4. Check remaining sectors for additional tarifas ---
-            if len(options['sectores']) > 1:
-                for sector_name in options['sectores'][1:]:
-                    try:
-                        # Re-open sector dropdown and select this sector
-                        sector_buttons = self.driver.find_elements(By.CSS_SELECTOR,
-                            "button[id*='headlessui-listbox-button']")
-                        if len(sector_buttons) <= 1:
-                            break
-                        self.driver.execute_script("arguments[0].click();", sector_buttons[1])
-                        time.sleep(0.8)
-
-                        sector_opts = self.driver.find_elements(By.CSS_SELECTOR,
-                            "li[id*='headlessui-listbox-option']")
-                        clicked = False
-                        for opt in sector_opts:
-                            if opt.text.strip() == sector_name:
-                                self.driver.execute_script("arguments[0].click();", opt)
-                                clicked = True
-                                time.sleep(1)
-                                break
-                        if not clicked:
-                            self.driver.execute_script("document.body.click();")
-                            time.sleep(0.3)
-                            continue
-
-                        # Open tarifa and collect additional values
-                        tarifa_btn = self.driver.find_element(By.CSS_SELECTOR,
-                            "button[id*='headlessui-combobox-button']")
-                        for _ in range(10):
-                            if not tarifa_btn.get_attribute('disabled'):
-                                break
-                            time.sleep(0.3)
-                            tarifa_btn = self.driver.find_element(By.CSS_SELECTOR,
-                                "button[id*='headlessui-combobox-button']")
-
-                        self.driver.execute_script("arguments[0].click();", tarifa_btn)
-                        time.sleep(0.8)
-
-                        tarifa_opts = self.driver.find_elements(By.CSS_SELECTOR,
-                            "li[id*='headlessui-combobox-option']")
-                        for opt in tarifa_opts:
-                            valor = opt.text.strip()
-                            if valor and valor not in options['valores']:
-                                options['valores'].append(valor)
-
-                        self.driver.execute_script("document.activeElement.blur(); document.body.click();")
-                        time.sleep(0.3)
-                    except Exception as e:
-                        self.log(f"  Error extrayendo tarifas para sector '{sector_name}': {e}")
+                except Exception as e:
+                    self.log(f"  Error extrayendo tarifas para sector '{sector_name}': {str(e)[:120]}")
+                i += 1
 
             self.log(f"  Valores: {options['valores']}")
             self.log(f"  Tipos documento: {options['tipos_documento']} (estándar)")
@@ -475,170 +392,16 @@ class TicketAutomation:
 
             return options
 
+        except PaginaInesperada as e:
+            self.log(f"✗ {e}")
+            self._guardar_diagnostico('template')
+            return None
         except Exception as e:
             self.log(f"✗ Error extrayendo opciones del evento: {e}")
             import traceback
             self.log(f"  Detalle: {traceback.format_exc()}")
+            self._guardar_diagnostico('template')
             return None
-
-    def normalize_datetime_string(self, datetime_str):
-        """
-        Normalize date/time strings from Google Sheets to match website format.
-        Handles locale-dependent formats from Windows and Mac.
-
-        Args:
-            datetime_str: Date/time string from Google Sheets (e.g., "22/11/2025, 4:00 p.m." or "11/22/2025, 4:00 PM")
-
-        Returns:
-            Normalized string in website format (e.g., "11/22/2025, 4:00 PM") or original if parsing fails
-        """
-        if not datetime_str or not isinstance(datetime_str, str):
-            return datetime_str
-
-        datetime_str = datetime_str.strip()
-
-        # Normalize all whitespace variants FIRST (non-breaking spaces, double spaces, etc.)
-        # This is critical for cross-platform matching (website vs Sheets vs user input)
-        normalized = datetime_str
-        normalized = normalized.replace('\u00a0', ' ')  # Non-breaking space
-        normalized = normalized.replace('\u2009', ' ')  # Thin space
-        normalized = normalized.replace('\u202f', ' ')  # Narrow no-break space
-        normalized = re.sub(r'\s+', ' ', normalized)    # Collapse multiple spaces
-        normalized = normalized.strip()
-
-        # Pre-normalize AM/PM BEFORE trying formats
-        # Windows Spanish locale uses "p. m." / "a. m." which no strptime directive handles
-        normalized = normalized.replace('a. m.', 'AM').replace('p. m.', 'PM')
-        normalized = normalized.replace('a.m.', 'AM').replace('p.m.', 'PM')
-        normalized = re.sub(r'(?i)\bam\b', 'AM', normalized)
-        normalized = re.sub(r'(?i)\bpm\b', 'PM', normalized)
-
-        # Try multiple common formats from different locales
-        # Note: %P is NOT a valid Python strptime directive - all formats use %p (uppercase AM/PM)
-        formats_to_try = [
-            # Windows Spanish/Latin American formats (DD/MM)
-            "%d/%m/%Y, %I:%M %p",      # "22/11/2025, 4:00 PM"
-            "%d/%m/%Y, %I:%M%p",       # "22/11/2025, 4:00PM" (no space)
-            # US English formats (MM/DD, Mac default)
-            "%m/%d/%Y, %I:%M %p",      # "11/22/2025, 4:00 PM"
-            "%m/%d/%Y, %I:%M%p",       # "11/22/2025, 4:00PM"
-            # ISO formats
-            "%Y-%m-%d %H:%M:%S",       # "2025-11-22 16:00:00"
-            "%Y-%m-%d %H:%M",          # "2025-11-22 16:00"
-            # Alternative separators
-            "%d-%m-%Y, %I:%M %p",      # "22-11-2025, 4:00 PM"
-            "%m-%d-%Y, %I:%M %p",      # "11-22-2025, 4:00 PM"
-        ]
-
-        # Try parsing the pre-normalized string with each format
-        for fmt in formats_to_try:
-            try:
-                dt = datetime.strptime(normalized, fmt)
-                # Return in website's expected format: MM/DD/YYYY, H:MM AM/PM (uppercase)
-                result = dt.strftime("%m/%d/%Y, %I:%M %p").upper()
-                # Remove leading zero from hour if present (e.g., "04:00" -> "4:00")
-                result = re.sub(r', 0(\d:\d{2} [AP]M)', r', \1', result)
-                return result
-            except ValueError:
-                continue
-
-        # If no format worked, try DD/MM vs MM/DD swap as last resort
-        # Look for pattern: DD/MM/YYYY or MM/DD/YYYY
-        date_pattern = r'(\d{1,2})/(\d{1,2})/(\d{4})'
-        match = re.search(date_pattern, normalized)
-        if match:
-            first_num = int(match.group(1))
-            second_num = int(match.group(2))
-            year = match.group(3)
-
-            # If first number is > 12, it must be day (DD/MM format)
-            if first_num > 12:
-                # Swap to MM/DD format
-                day = match.group(1)
-                month = match.group(2)
-                # Replace in the string
-                old_date = f"{day}/{month}/{year}"
-                new_date = f"{month.zfill(2)}/{day.zfill(2)}/{year}"
-                normalized = normalized.replace(old_date, new_date)
-
-        # Remove leading zero from hour if present (ensure consistency with parsed dates)
-        normalized = re.sub(r', 0(\d:\d{2} [AP]M)', r', \1', normalized)
-
-        return normalized
-
-    def dates_match(self, date_str1, date_str2):
-        """
-        Compare two date/time strings, ignoring format differences.
-
-        Args:
-            date_str1: First date/time string
-            date_str2: Second date/time string
-
-        Returns:
-            True if dates represent the same moment in time, False otherwise
-        """
-        if not date_str1 or not date_str2:
-            return False
-
-        # Try exact match first (fastest)
-        if date_str1.strip() == date_str2.strip():
-            return True
-
-        # Try normalized comparison
-        norm1 = self.normalize_datetime_string(date_str1)
-        norm2 = self.normalize_datetime_string(date_str2)
-
-        if norm1 == norm2:
-            return True
-
-        # Try case-insensitive comparison as last resort
-        return norm1.upper() == norm2.upper()
-
-    def normalize_text(self, text):
-        """
-        Normalize generic text for comparison (non-datetime strings).
-        Handles whitespace, case, and common formatting variations.
-
-        Args:
-            text: Text string to normalize
-
-        Returns:
-            Normalized text string
-        """
-        if not text or not isinstance(text, str):
-            return text
-
-        # Strip whitespace
-        normalized = text.strip()
-
-        # Normalize multiple spaces to single space
-        normalized = re.sub(r'\s+', ' ', normalized)
-
-        # Remove non-breaking spaces and other Unicode whitespace
-        normalized = normalized.replace('\u00a0', ' ').replace('\u2009', ' ')
-
-        return normalized
-
-    def text_matches(self, text1, text2):
-        """
-        Compare two text strings with flexible matching.
-
-        Args:
-            text1: First text string
-            text2: Second text string
-
-        Returns:
-            True if texts match (case-insensitive, whitespace-normalized), False otherwise
-        """
-        if not text1 or not text2:
-            return False
-
-        # Normalize both texts
-        norm1 = self.normalize_text(text1)
-        norm2 = self.normalize_text(text2)
-
-        # Case-insensitive comparison
-        return norm1.upper() == norm2.upper()
 
     def get_column_index(self, column_name, worksheet=None):
         """
@@ -1064,12 +827,81 @@ class TicketAutomation:
             return False
 
 
-    def _fallar_fila(self, motivo):
-        """Deja el motivo para que process_* lo escriba en 'Resultado'."""
+    # Filas seguidas con la página distinta a la esperada antes de cortar el lote
+    MAX_FALLOS_DE_PAGINA = 3
+
+    def _fallar_fila(self, motivo, pagina_inesperada=None):
+        """Deja el motivo para que process_* lo escriba en 'Resultado'. Con
+        `pagina_inesperada` (una etiqueta corta) además guarda el diagnóstico
+        de la página: el problema no es la fila sino lo que muestra el POS."""
         self.ultimo_error = motivo
         self.log(f"  ✗ {motivo}")
+        if pagina_inesperada:
+            self.fallo_de_pagina = True
+            self._guardar_diagnostico(pagina_inesperada)
         self.log("  ⏭️  Saltando esta entrada...")
         return False
+
+    # Máximo de diagnósticos (captura + HTML) por sesión: si el POS cambió,
+    # todas las filas fallan igual y con los primeros alcanza.
+    MAX_DIAGNOSTICOS = 5
+
+    _JS_DIAGNOSTICO = """
+        const t = e => (e.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+        const q = sel => [...document.querySelectorAll(sel)];
+        return {
+            url: location.href,
+            titulo: document.title,
+            desplegables: q('button[aria-haspopup], [role=combobox], select').map(e => ({
+                etiqueta: e.tagName.toLowerCase(), id: e.id, rol: e.getAttribute('role'),
+                haspopup: e.getAttribute('aria-haspopup'), deshabilitado: e.disabled === true,
+                texto: t(e) || e.value || ''})),
+            opciones_abiertas: q('[role=option]').map(t).slice(0, 40),
+            etiquetas: q('label').map(t).filter(Boolean).slice(0, 30),
+            botones: q('button').map(t).filter(Boolean).slice(0, 30),
+            titulos: q('h1, h2, h3').map(t).filter(Boolean).slice(0, 10),
+            alertas: q('[role=alert]').map(t).filter(Boolean).slice(0, 10),
+        };"""
+
+    def _guardar_diagnostico(self, etiqueta):
+        """Qué había en la página cuando no se encontró lo esperado: lo deja en
+        el log y guarda captura, HTML y un resumen en ~/TicketeraBuena-diagnostico
+        para poder arreglarlo sin tener que reproducirlo. Nunca corta el flujo."""
+        try:
+            info = self.driver.execute_script(self._JS_DIAGNOSTICO)
+            self.log("  ── Diagnóstico de la página ──")
+            self.log(f"  URL: {info['url']}  |  Título: {info['titulo']}")
+            desplegables = [
+                f"{d['id'] or '(sin id)'}='{d['texto']}'" + (" [deshabilitado]" if d['deshabilitado'] else "")
+                for d in info['desplegables']]
+            self.log(f"  Desplegables en la página ({len(desplegables)}): {desplegables}")
+            if info['opciones_abiertas']:
+                self.log(f"  Opciones abiertas: {info['opciones_abiertas']}")
+            self.log(f"  Etiquetas: {info['etiquetas']}")
+            self.log(f"  Botones: {info['botones']}")
+            if info['titulos']:
+                self.log(f"  Títulos: {info['titulos']}")
+            if info['alertas']:
+                self.log(f"  Alertas: {info['alertas']}")
+
+            if self.diagnosticos_guardados >= self.MAX_DIAGNOSTICOS:
+                return
+            self.diagnosticos_guardados += 1
+            carpeta = os.path.join(os.path.expanduser("~"), "TicketeraBuena-diagnostico")
+            os.makedirs(carpeta, exist_ok=True)
+            nombre = re.sub(r'[^A-Za-z0-9_-]+', '-', etiqueta)
+            base = os.path.join(
+                carpeta, f"{datetime.now():%Y%m%d-%H%M%S}-{self.diagnosticos_guardados}-{nombre}")
+            self.driver.save_screenshot(base + ".png")
+            with open(base + ".html", "w", encoding="utf-8") as f:
+                f.write(self.driver.page_source)
+            with open(base + ".json", "w", encoding="utf-8") as f:
+                json.dump({**info, 'version': __version__, 'fila': self.current_row,
+                           'motivo': self.ultimo_error}, f, ensure_ascii=False, indent=2)
+            self.log(f"  Captura, HTML y resumen guardados en: {base}.png / .html / .json")
+            self.log("  (mandale esos archivos a quien mantiene la ticketera)")
+        except Exception as e:
+            self.log(f"  ⚠ No se pudo guardar el diagnóstico: {str(e)[:120]}")
 
     def _leer_opciones(self, xpath, timeout):
         """Opciones abiertas de un desplegable y su texto. Usa textContent
@@ -1078,12 +910,216 @@ class TicketAutomation:
         fin = time.time() + timeout
         opciones, textos = [], []
         while time.time() < fin:
-            opciones = self.driver.find_elements(By.XPATH, xpath)
-            textos = [(o.get_attribute('textContent') or '').strip() for o in opciones]
+            try:
+                opciones = self.driver.find_elements(By.XPATH, xpath)
+                textos = [(o.get_attribute('textContent') or '').strip() for o in opciones]
+            except StaleElementReferenceException:
+                opciones, textos = [], []
             if opciones and all(textos):
                 break
             time.sleep(0.2)
         return opciones, textos
+
+    _JS_CLICK_COMPLETO = """
+        const el = arguments[0];
+        for (const tipo of ['mousedown', 'mouseup', 'click']) {
+            el.dispatchEvent(new MouseEvent(tipo,
+                {bubbles: true, cancelable: true, view: window, button: 0}));
+        }"""
+
+    def _click_completo(self, elemento):
+        """mousedown + mouseup + click. Un .click() de JavaScript solo dispara
+        'click', y desde la migración del POS la opción del combobox de tarifa
+        elige en 'mousedown': con .click() no quedaba nada seleccionado."""
+        self.driver.execute_script(self._JS_CLICK_COMPLETO, elemento)
+
+    def _cerrar_desplegables(self):
+        """Cierra lo que haya quedado abierto (click completo fuera)."""
+        try:
+            self.driver.execute_script(
+                "document.activeElement && document.activeElement.blur();"
+                + self._JS_CLICK_COMPLETO.replace("arguments[0]", "document.body"))
+        except Exception:
+            pass
+
+    def _boton_desplegable(self, campo, timeout=5):
+        """Botón del desplegable `campo` (seleccion.CAMPO_*), o None si la
+        página no lo tiene pasado el timeout."""
+        nombre, posicion = campo
+        fin = time.time() + timeout
+        while True:
+            try:
+                botones = self.driver.find_elements(By.XPATH, seleccion.XPATH_BOTON_DESPLEGABLE)
+                ids = [(b.get_attribute('id') or '') for b in botones]
+                idx = seleccion.ubicar_desplegable(ids, nombre, posicion)
+                if idx is not None:
+                    return botones[idx]
+            except StaleElementReferenceException:
+                pass
+            if time.time() >= fin:
+                return None
+            time.sleep(0.2)
+
+    def _texto_desplegable(self, campo):
+        """Lo que muestra ahora el desplegable `campo` ('' si no está)."""
+        try:
+            boton = self._boton_desplegable(campo, timeout=0)
+            return (boton.get_attribute('textContent') or '').strip() if boton else ''
+        except StaleElementReferenceException:
+            return ''
+
+    def _abrir_desplegable(self, nombre, campo, timeout=5):
+        """Ubica el desplegable `campo`, espera a que esté habilitado, lo abre y
+        devuelve (opciones, textos). Lanza PaginaInesperada si no está, no se
+        habilita o no muestra opciones.
+
+        El POS vuelve a dibujar el formulario cuando cambia algo (el sector se
+        habilita recién al procesar la función elegida): si el botón cambia
+        justo en el medio, se lo vuelve a buscar en vez de fallar la fila."""
+        problema = f"No se encontró el selector de {nombre}"
+        for _ in range(2):
+            fin = time.time() + 3
+            while True:
+                try:
+                    boton = self._boton_desplegable(campo, timeout=timeout)
+                    if boton is None:
+                        raise PaginaInesperada(f"No se encontró el selector de {nombre}")
+                    if boton.is_enabled():
+                        if boton.get_attribute('aria-expanded') != 'true':
+                            self.driver.execute_script("arguments[0].click();", boton)
+                        break
+                    problema = f"El selector de {nombre} está deshabilitado"
+                except StaleElementReferenceException:
+                    pass
+                if time.time() >= fin:
+                    raise PaginaInesperada(problema)
+                time.sleep(0.2)
+            opciones, textos = self._leer_opciones(seleccion.XPATH_OPCION_DESPLEGABLE, timeout=3)
+            if opciones:
+                return opciones, textos
+            problema = f"El selector de {nombre} no mostró opciones"
+        raise PaginaInesperada(problema)
+
+    def _elegir_en_desplegable(self, nombre, campo, elegir):
+        """Abre el desplegable `campo`, elige la opción que indica
+        `elegir(textos) -> índice` y CONFIRMA que el POS quedó mostrando esa
+        opción. Devuelve el texto elegido.
+
+        Lanza PaginaInesperada si el desplegable no está, no se habilita o no
+        abre, y seleccion.SeleccionError si la fila no se resuelve a una opción
+        o el POS quedó con otra."""
+        opciones, textos = self._abrir_desplegable(nombre, campo)
+        self.log(f"  Opciones de {nombre}: {textos}")
+        idx = elegir(textos)
+        self._click_completo(opciones[idx])
+
+        esperado = seleccion.normalizar(textos[idx])
+        fin = time.time() + 3
+        while True:
+            mostrado = self._texto_desplegable(campo)
+            if seleccion.normalizar(mostrado) == esperado:
+                return textos[idx]
+            if time.time() >= fin:
+                raise seleccion.SeleccionError(
+                    f"Se pidió {nombre} '{textos[idx]}' y el POS quedó en '{mostrado}'")
+            time.sleep(0.2)
+
+    def _seleccionar_en(self, nombre, campo, elegir):
+        """_elegir_en_desplegable, pero una falla deja el motivo de la fila y
+        devuelve None en vez de lanzar."""
+        etiqueta = re.sub(r'\s+', '-', nombre)
+        try:
+            return self._elegir_en_desplegable(nombre, campo, elegir)
+        except seleccion.SeleccionError as e:
+            self._fallar_fila(f"Error - {e}")
+        except PaginaInesperada as e:
+            self._fallar_fila(f"Error - {e}", pagina_inesperada=etiqueta)
+        except Exception as e:
+            self._fallar_fila(f"Error - No se pudo seleccionar {nombre}: {str(e)[:80]}",
+                              pagina_inesperada=etiqueta)
+        return None
+
+    def _seleccionar_funcion(self, row_data):
+        """PASO 1. True si quedó elegida (y confirmada) la función de la fila.
+        Antes, si no encontraba el desplegable, seguía de largo sin avisar."""
+        funcion = str(row_data.get('Función', '')).strip()
+        self.log(f"1. Seleccionando función: {funcion or '(primera disponible)'}")
+        elegida = self._seleccionar_en(
+            'Función', seleccion.CAMPO_FUNCION,
+            lambda textos: seleccion.elegir_funcion(funcion, textos))
+        if elegida is None:
+            return False
+        self.log(f"  ✓ Función seleccionada: {elegida}")
+        return True
+
+    _JS_PONER_VALOR = """
+        const el = arguments[0], valor = String(arguments[1]);
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
+            .set.call(el, valor);
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+        el.dispatchEvent(new Event('change', {bubbles: true}));"""
+
+    def _poner_cantidad(self, cantidad):
+        """PASO 4 de innominados. True si el POS quedó con esa cantidad.
+
+        Desde la migración del POS el campo es un input controlado por React:
+        asignarle el.value = N y disparar 'input' (lo que se hacía antes) deja
+        el número a la vista pero React no se entera y la cantidad real sigue
+        en 1. Hay que usar el setter nativo del input. Después se relee el
+        campo: si el POS recortó el número (máximo de la tarifa) o no lo tomó,
+        lo vuelve a dibujar con SU valor y la fila falla en vez de emitir otra
+        cantidad."""
+        try:
+            cantidad = str(int(str(cantidad).strip()))
+        except ValueError:
+            return self._fallar_fila(f"Error - Cantidad inválida: '{cantidad}'")
+        self.log(f"4. Ingresando cantidad desde Sheet: {cantidad}")
+        try:
+            campo = WebDriverWait(self.driver, 5).until(
+                EC.presence_of_element_located((By.ID, "items.0.quantity")))
+        except TimeoutException:
+            return self._fallar_fila("Error - No se encontró el campo de cantidad",
+                                     pagina_inesperada='Cantidad')
+        try:
+            self.driver.execute_script(self._JS_PONER_VALOR, campo, cantidad)
+            time.sleep(0.5)
+            mostrado = (self.driver.find_element(By.ID, "items.0.quantity")
+                        .get_attribute('value') or '').strip()
+        except Exception as e:
+            return self._fallar_fila(f"Error - No se pudo poner la cantidad: {str(e)[:80]}",
+                                     pagina_inesperada='Cantidad')
+        if mostrado != cantidad:
+            return self._fallar_fila(
+                f"Error - Se pidió cantidad {cantidad} y el POS quedó en '{mostrado}' "
+                f"(¿supera el máximo de la tarifa?)")
+        self.log(f"  ✓ Cantidad ingresada: {cantidad}")
+        return True
+
+    def _abrir_tarifa(self):
+        """Abre el combobox de tarifa (se habilita al elegir sector). El POS lo
+        vuelve a montar cuando cambia el sector: si cambia justo al abrirlo, se
+        reintenta. TimeoutException si no aparece habilitado."""
+        for intento in (1, 2):
+            try:
+                boton = WebDriverWait(self.driver, 5).until(
+                    EC.element_to_be_clickable((By.XPATH, seleccion.XPATH_BOTON_TARIFA)))
+                self.driver.execute_script("arguments[0].click();", boton)
+                return
+            except StaleElementReferenceException:
+                if intento == 2:
+                    raise
+
+    def _tarifa_mostrada(self):
+        """Lo que muestra el combobox de tarifa: el valor del input que está
+        junto a su botón (no "el primer combobox de la página", que podría ser
+        otro). None si no se puede leer."""
+        try:
+            boton = self.driver.find_element(By.XPATH, seleccion.XPATH_BOTON_TARIFA)
+            return self.driver.execute_script(
+                "const i = arguments[0].parentElement.querySelector('input');"
+                "return i ? i.value : null;", boton)
+        except Exception:
+            return None
 
     def _seleccionar_sector_y_tarifa(self, row_data):
         """PASO 2 y 3. Devuelve True si quedaron elegidos el sector y la tarifa
@@ -1091,52 +1127,51 @@ class TicketAutomation:
         resuelve a una única opción, la fila falla con el motivo."""
         sector = row_data.get('Sector', '')
         valor = row_data.get('Valor', '')
-        listbox_xpath = "//button[contains(@id, 'headlessui-listbox-button')]"
-        opcion_xpath = "//li[contains(@id, 'headlessui-listbox-option')]"
 
         # PASO 2: Sector
         self.log(f"2. Seleccionando sector: {sector}")
-        try:
-            sector_buttons = self.driver.find_elements(By.XPATH, listbox_xpath)
-            if len(sector_buttons) < 2:
-                return self._fallar_fila("No se encontró el selector de Sector")
-            self.driver.execute_script("arguments[0].click();", sector_buttons[1])
-            opciones, textos = self._leer_opciones(opcion_xpath, timeout=5)
-            self.log(f"  Sectores disponibles: {textos}")
-            try:
-                idx = seleccion.elegir_sector(sector, textos)
-            except seleccion.SeleccionError as e:
-                self.driver.execute_script("document.body.click();")
-                return self._fallar_fila(f"Error - {e}")
-            self.driver.execute_script("arguments[0].click();", opciones[idx])
-            time.sleep(0.5)
-            # Verificar que el POS quedó con ese sector (no con otro parecido)
-            elegido = self.driver.find_elements(By.XPATH, listbox_xpath)[1].text.strip()
-            if seleccion.normalizar(elegido) != seleccion.normalizar(textos[idx]):
-                return self._fallar_fila(
-                    f"Error - Se pidió sector '{textos[idx]}' y el POS quedó en '{elegido}'")
-            self.log(f"  ✓ Sector seleccionado: {textos[idx]}")
-        except Exception as e:
-            return self._fallar_fila(f"Error - No se pudo seleccionar sector: {str(e)[:80]}")
+        elegido = self._seleccionar_en(
+            'Sector', seleccion.CAMPO_SECTOR,
+            lambda textos: seleccion.elegir_sector(sector, textos))
+        if elegido is None:
+            return False
+        self.log(f"  ✓ Sector seleccionado: {elegido}")
 
         # PASO 3: Tarifa
         self.log(f"3. Seleccionando tarifa: {valor}")
         try:
-            tarifa_button = WebDriverWait(self.driver, 5).until(
-                EC.element_to_be_clickable((By.XPATH, "//button[contains(@id, 'headlessui-combobox-button')]")))
-            self.driver.execute_script("arguments[0].click();", tarifa_button)
-            opciones, textos = self._leer_opciones(
-                "//li[contains(@id, 'headlessui-combobox-option')]", timeout=3)
+            self._abrir_tarifa()
+        except TimeoutException:
+            return self._fallar_fila("Error - No se encontró el selector de Tarifa",
+                                     pagina_inesperada='Tarifa')
+        try:
+            opciones, textos = self._leer_opciones(seleccion.XPATH_OPCION_TARIFA, timeout=3)
+            self.log(f"  Opciones de Tarifa: {textos}")
             try:
                 idx = seleccion.elegir_tarifa(valor, textos)
             except seleccion.SeleccionError as e:
-                self.driver.execute_script("document.body.click();")
                 return self._fallar_fila(f"Error - {e}")
-            self.driver.execute_script("arguments[0].click();", opciones[idx])
+            self._click_completo(opciones[idx])
+
+            # Confirmar que el POS quedó con esa tarifa (y no vacío o con otra)
+            esperado = seleccion.normalizar(textos[idx])
+            fin = time.time() + 3
+            while True:
+                mostrado = self._tarifa_mostrada()
+                if mostrado is None:
+                    self.log("  ⚠ No se pudo leer la tarifa elegida para confirmarla; se continúa")
+                    break
+                if seleccion.normalizar(mostrado) == esperado:
+                    break
+                if time.time() >= fin:
+                    return self._fallar_fila(
+                        f"Error - Se pidió tarifa '{textos[idx]}' y el POS quedó en '{mostrado}'",
+                        pagina_inesperada='Tarifa')
+                time.sleep(0.2)
             self.log(f"  ✓ Tarifa seleccionada: {textos[idx]}")
-            time.sleep(0.3)
         except Exception as e:
-            return self._fallar_fila(f"Error - No se pudo seleccionar tarifa: {str(e)[:80]}")
+            return self._fallar_fila(f"Error - No se pudo seleccionar tarifa: {str(e)[:80]}",
+                                     pagina_inesperada='Tarifa')
         return True
 
     def emitir_ticket_completo(self, row_data, row_number):
@@ -1148,139 +1183,11 @@ class TicketAutomation:
             # Set current row for error handling
             self.current_row = row_number
 
-            # PASO 1: Seleccionar función
-            funcion = str(row_data.get('Función', '')).strip()
-            if funcion:
-                self.log(f"1. Seleccionando función: {funcion}")
-            else:
-                self.log("1. Seleccionando función (primera disponible)...")
+            # PASO 1: Función (reglas en seleccion.py)
+            if not self._seleccionar_funcion(row_data):
+                self._navigate_to_sale_page()
+                return None
 
-            # Click en el primer listbox button (selector de función)
-            funcion_buttons = self.driver.find_elements(By.XPATH,
-                "//button[contains(@id, 'headlessui-listbox-button') and contains(@class, 'cursor-default')]")
-
-            if len(funcion_buttons) > 0:
-                # Click en el primer button (función)
-                if self.headless_mode:
-                    self.driver.execute_script("arguments[0].click();", funcion_buttons[0])
-                else:
-                    funcion_buttons[0].click()
-
-                # Esperar que se desplieguen las opciones
-                time.sleep(0.5)
-
-                # Listar TODAS las opciones disponibles
-                opciones_elements = self.driver.find_elements(By.XPATH,
-                    "//li[contains(@id, 'headlessui-listbox-option')]//span[contains(@class, 'block truncate')]")
-                opciones_disponibles = [opt.text.strip() for opt in opciones_elements]
-                self.log(f"  Opciones de función disponibles: {opciones_disponibles}")
-
-                if funcion:
-                    # Normalize the function from Google Sheets for locale-independent comparison
-                    funcion_normalizada = self.normalize_datetime_string(funcion)
-                    self.log(f"  Función del Sheet: '{funcion}' (normalizada: '{funcion_normalizada}')")
-
-                    # Find matching option using flexible date matching
-                    matching_option = None
-                    for opcion in opciones_disponibles:
-                        if self.dates_match(funcion, opcion):
-                            matching_option = opcion
-                            break
-
-                    # Verificar si la función del Sheet está en las opciones del dropdown
-                    if matching_option:
-                        # La función existe: buscar y hacer click en la opción EXACTA del dropdown
-                        self.log(f"  ✓ Función '{funcion}' coincide con '{matching_option}' en el dropdown")
-
-                        try:
-                            # Find and click the matching option
-                            # Re-fetch elements to avoid stale element issues
-                            opciones_li = self.driver.find_elements(By.XPATH,
-                                "//li[contains(@id, 'headlessui-listbox-option')]")
-
-                            funcion_option = None
-                            for li_elem in opciones_li:
-                                try:
-                                    span_elem = li_elem.find_element(By.XPATH, ".//span[contains(@class, 'block truncate')]")
-                                    # Use dates_match for consistency (handles whitespace/encoding diffs after re-fetch)
-                                    if self.dates_match(span_elem.text.strip(), matching_option):
-                                        funcion_option = li_elem
-                                        break
-                                except:
-                                    continue
-
-                            if funcion_option:
-                                # Click en la opción
-                                if self.headless_mode:
-                                    self.driver.execute_script("arguments[0].click();", funcion_option)
-                                else:
-                                    funcion_option.click()
-
-                                self.log(f"  ✓ Función seleccionada: {funcion}")
-                                time.sleep(0.3)
-                            else:
-                                # Debug: show exact bytes to diagnose encoding issues
-                                refetched = [li.find_element(By.XPATH, ".//span[contains(@class, 'block truncate')]").text
-                                             for li in opciones_li if li.find_elements(By.XPATH, ".//span[contains(@class, 'block truncate')]")]
-                                self.log(f"  DEBUG refetched options: {refetched}")
-                                self.log(f"  DEBUG matching_option repr: {repr(matching_option)}")
-                                raise Exception(f"No se encontró el elemento para '{matching_option}'")
-
-                        except Exception as e:
-                            self.log(f"  ✗ Error haciendo click en función: {e}")
-                            # Si falla el click, intentar cerrar dropdown y reportar error
-                            try:
-                                self.driver.execute_script("document.body.click();")
-                            except:
-                                pass
-
-                            # Actualizar Sheet con error
-                            if self.sheet:
-                                try:
-                                    error_msg = f"ERROR: No se pudo seleccionar función '{funcion}'"
-                                    self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                                except:
-                                    pass
-
-                            self.log(f"  ⏭️  Saltando esta entrada...")
-                            self._navigate_to_sale_page()
-                            return
-
-                    else:
-                        # La función del Sheet NO existe en el dropdown - ERROR CRÍTICO
-                        self.log(f"  ✗✗✗ ERROR CRÍTICO: Función '{funcion}' NO coincide con ninguna opción del dropdown ✗✗✗")
-                        self.log(f"  Funciones válidas del evento: {opciones_disponibles}")
-                        self.log(f"  Función en Google Sheet: '{funcion}'")
-
-                        # Cerrar el dropdown
-                        try:
-                            self.driver.execute_script("document.body.click();")
-                            time.sleep(0.3)
-                        except:
-                            pass
-
-                        # Actualizar Sheet con error
-                        if self.sheet:
-                            try:
-                                error_msg = f"ERROR: Función '{funcion}' no válida. Opciones: {', '.join(opciones_disponibles)}"
-                                self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                            except:
-                                pass
-
-                        # SKIP esta entrada
-                        self.log(f"  ⏭️  Saltando esta entrada y continuando con la siguiente...")
-                        self._navigate_to_sale_page()
-                        return
-
-                else:
-                    # Si no hay función especificada, usar la primera
-                    self.log("  Sin función especificada, usando primera disponible")
-                    self.wait_and_click(
-                        "//li[contains(@id, 'headlessui-listbox-option')][1]",
-                        timeout=5,
-                        description="primera función"
-                    )
-            
             # PASO 2 y 3: Sector y tarifa (reglas en seleccion.py)
             if not self._seleccionar_sector_y_tarifa(row_data):
                 self._navigate_to_sale_page()
@@ -1330,135 +1237,15 @@ class TicketAutomation:
                 # PASO 6b: Seleccionar tipo de documento
                 self.log(f"6b. Seleccionando tipo de documento del Sheet: {tipo_documento}")
 
-                # Buscar el listbox button que contiene un tipo de documento (DNI, CI, Pasaporte, etc.)
-                # Buscar por contenido que tenga palabras comunes de tipos de documento
-                tipo_doc_button = None
-                try:
-                    # Buscar botón que contenga texto relacionado a documentos
-                    posibles_tipos = ['DNI', 'CI', 'Pasaporte', 'Otro', 'Documento']
-                    for tipo in posibles_tipos:
-                        try:
-                            tipo_doc_button = self.driver.find_element(By.XPATH,
-                                f"//button[contains(@id, 'headlessui-listbox-button')]//span[contains(text(), '{tipo}')]/..")
-                            self.log(f"  ✓ Encontrado listbox de tipo de documento con texto '{tipo}'")
-                            break
-                        except:
-                            continue
-
-                    if not tipo_doc_button:
-                        self.log(f"  ⚠ No se encontró listbox de tipo de documento por contenido, intentando con el último button...")
-                        # Fallback: usar el último listbox button encontrado
-                        tipo_doc_buttons = self.driver.find_elements(By.XPATH,
-                            "//button[contains(@id, 'headlessui-listbox-button')]")
-                        if len(tipo_doc_buttons) > 0:
-                            tipo_doc_button = tipo_doc_buttons[-1]  # Último button
-                            self.log(f"  Usando último listbox button (total: {len(tipo_doc_buttons)})")
-
-                except Exception as e:
-                    self.log(f"  ✗ Error buscando listbox de tipo de documento: {e}")
-
-                if tipo_doc_button:
-                    try:
-                        # Hacer click en el botón para abrir el dropdown
-                        self.log(f"  Abriendo dropdown de tipo de documento...")
-                        if self.headless_mode:
-                            self.driver.execute_script("arguments[0].click();", tipo_doc_button)
-                        else:
-                            tipo_doc_button.click()
-
-                        # Esperar a que aparezcan las opciones
-                        time.sleep(0.5)
-
-                        # Listar TODAS las opciones disponibles en el dropdown
-                        opciones_elements = self.driver.find_elements(By.XPATH,
-                            "//li[contains(@id, 'headlessui-listbox-option')]//span[contains(@class, 'block truncate')]")
-                        opciones_disponibles = [opt.text.strip() for opt in opciones_elements]
-                        self.log(f"  Opciones disponibles en dropdown: {opciones_disponibles}")
-
-                        # Find matching option using flexible text matching
-                        matching_tipo = None
-                        for opcion in opciones_disponibles:
-                            if self.text_matches(tipo_documento, opcion):
-                                matching_tipo = opcion
-                                break
-
-                        # Verificar si el tipo del Sheet está en las opciones del dropdown
-                        if matching_tipo:
-                            # El tipo existe: buscar y hacer click en la opción EXACTA del dropdown
-                            self.log(f"  ✓ Tipo '{tipo_documento}' coincide con '{matching_tipo}' en el dropdown")
-
-                            # XPath que busca el texto exacto dentro del span (usar el matching_tipo del dropdown)
-                            tipo_option_xpath = f"//li[contains(@id, 'headlessui-listbox-option')]//span[contains(@class, 'block truncate') and text()='{matching_tipo}']"
-
-                            tipo_option = WebDriverWait(self.driver, 5).until(
-                                EC.element_to_be_clickable((By.XPATH, tipo_option_xpath))
-                            )
-
-                            # Click en la opción
-                            if self.headless_mode:
-                                self.driver.execute_script("arguments[0].click();", tipo_option)
-                            else:
-                                tipo_option.click()
-
-                            self.log(f"  ✓ Tipo de documento seleccionado: {tipo_documento}")
-                            time.sleep(0.3)
-
-                        else:
-                            # El tipo del Sheet NO existe en el dropdown - ERROR CRÍTICO
-                            self.log(f"  ✗✗✗ ERROR CRÍTICO: Tipo '{tipo_documento}' NO existe en el dropdown ✗✗✗")
-                            self.log(f"  Opciones válidas del evento: {opciones_disponibles}")
-                            self.log(f"  Tipo en Google Sheet: '{tipo_documento}'")
-                            self.log(f"  ⚠️  NO SE PROCESARÁ esta entrada para evitar emitir documentación ilegal")
-
-                            # Cerrar el dropdown
-                            try:
-                                self.driver.execute_script("document.body.click();")
-                                time.sleep(0.3)
-                            except:
-                                pass
-
-                            # Actualizar Sheet con error
-                            if self.sheet:
-                                try:
-                                    error_msg = f"ERROR: Tipo '{tipo_documento}' no válido para este evento. Opciones: {', '.join(opciones_disponibles)}"
-                                    self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                                except:
-                                    pass
-
-                            # SKIP esta entrada - volver al dashboard y salir del método
-                            self.log(f"  ⏭️  Saltando esta entrada y continuando con la siguiente...")
-                            self._navigate_to_sale_page()
-                            return  # Salir del método sin procesar esta entrada
-
-                    except Exception as e:
-                        self.log(f"  ✗ Error seleccionando tipo de documento: {str(e)}")
-                        import traceback
-                        self.log(f"  Detalle: {traceback.format_exc()}")
-
-                        # Intentar cerrar el dropdown
-                        try:
-                            self.driver.execute_script("document.body.click();")
-                            time.sleep(0.3)
-                        except:
-                            pass
-
-                        self.log(f"  ⚠ Continuando con valor por defecto")
-
-                else:
-                    # No se encontró el listbox de tipo de documento - ERROR
-                    self.log(f"  ✗✗✗ ERROR: No se encontró selector de tipo de documento ✗✗✗")
-
-                    # Actualizar Sheet con error
-                    if self.sheet:
-                        try:
-                            error_msg = f"ERROR: No se encontró selector de tipo de documento"
-                            self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                        except:
-                            pass
-
-                    self.log(f"  ⏭️  Saltando esta entrada...")
+                # Sin tipo de documento válido la fila NO se emite (evita emitir
+                # documentación con un tipo que no es el de la persona).
+                elegido = self._seleccionar_en(
+                    'tipo de documento', seleccion.CAMPO_TIPO_DOCUMENTO,
+                    lambda textos: seleccion.elegir_exacta(tipo_documento, textos, 'Tipo de documento'))
+                if elegido is None:
                     self._navigate_to_sale_page()
-                    return
+                    return None
+                self.log(f"  ✓ Tipo de documento seleccionado: {elegido}")
 
                 self.wait_and_send_keys("holders.0.firstName", nombre, description="nombre")
                 self.wait_and_send_keys("holders.0.lastName", apellido, description="apellido")
@@ -1639,183 +1426,22 @@ class TicketAutomation:
             # Set current row for error handling
             self.current_row = row_number
 
-            # PASO 1: Seleccionar función (IDÉNTICO A NOMINADOS)
-            funcion = str(row_data.get('Función', '')).strip()
-            if funcion:
-                self.log(f"1. Seleccionando función: {funcion}")
-            else:
-                self.log("1. Seleccionando función (primera disponible)...")
-
-            # Click en el primer listbox button (selector de función)
-            funcion_buttons = self.driver.find_elements(By.XPATH,
-                "//button[contains(@id, 'headlessui-listbox-button') and contains(@class, 'cursor-default')]")
-
-            if len(funcion_buttons) > 0:
-                # Click en el primer button (función)
-                if self.headless_mode:
-                    self.driver.execute_script("arguments[0].click();", funcion_buttons[0])
-                else:
-                    funcion_buttons[0].click()
-
-                # Esperar que se desplieguen las opciones
-                time.sleep(0.5)
-
-                # Listar TODAS las opciones disponibles
-                opciones_elements = self.driver.find_elements(By.XPATH,
-                    "//li[contains(@id, 'headlessui-listbox-option')]//span[contains(@class, 'block truncate')]")
-                opciones_disponibles = [opt.text.strip() for opt in opciones_elements]
-                self.log(f"  Opciones de función disponibles: {opciones_disponibles}")
-
-                if funcion:
-                    # Normalize the function from Google Sheets for locale-independent comparison
-                    funcion_normalizada = self.normalize_datetime_string(funcion)
-                    self.log(f"  Función del Sheet: '{funcion}' (normalizada: '{funcion_normalizada}')")
-
-                    # Find matching option using flexible date matching
-                    matching_option = None
-                    for opcion in opciones_disponibles:
-                        if self.dates_match(funcion, opcion):
-                            matching_option = opcion
-                            break
-
-                    # Verificar si la función del Sheet está en las opciones del dropdown
-                    if matching_option:
-                        # La función existe: buscar y hacer click en la opción EXACTA del dropdown
-                        self.log(f"  ✓ Función '{funcion}' coincide con '{matching_option}' en el dropdown")
-
-                        try:
-                            # Find and click the matching option
-                            # Re-fetch elements to avoid stale element issues
-                            opciones_li = self.driver.find_elements(By.XPATH,
-                                "//li[contains(@id, 'headlessui-listbox-option')]")
-
-                            funcion_option = None
-                            for li_elem in opciones_li:
-                                try:
-                                    span_elem = li_elem.find_element(By.XPATH, ".//span[contains(@class, 'block truncate')]")
-                                    # Use dates_match for consistency (handles whitespace/encoding diffs after re-fetch)
-                                    if self.dates_match(span_elem.text.strip(), matching_option):
-                                        funcion_option = li_elem
-                                        break
-                                except:
-                                    continue
-
-                            if funcion_option:
-                                # Click en la opción
-                                if self.headless_mode:
-                                    self.driver.execute_script("arguments[0].click();", funcion_option)
-                                else:
-                                    funcion_option.click()
-
-                                self.log(f"  ✓ Función seleccionada: {funcion}")
-                                time.sleep(0.3)
-                            else:
-                                # Debug: show exact bytes to diagnose encoding issues
-                                refetched = [li.find_element(By.XPATH, ".//span[contains(@class, 'block truncate')]").text
-                                             for li in opciones_li if li.find_elements(By.XPATH, ".//span[contains(@class, 'block truncate')]")]
-                                self.log(f"  DEBUG refetched options: {refetched}")
-                                self.log(f"  DEBUG matching_option repr: {repr(matching_option)}")
-                                raise Exception(f"No se encontró el elemento para '{matching_option}'")
-
-                        except Exception as e:
-                            self.log(f"  ✗ Error haciendo click en función: {e}")
-                            # Si falla el click, intentar cerrar dropdown y reportar error
-                            try:
-                                self.driver.execute_script("document.body.click();")
-                            except:
-                                pass
-
-                            # Actualizar Sheet con error
-                            if self.sheet:
-                                try:
-                                    error_msg = f"ERROR: No se pudo seleccionar función '{funcion}'"
-                                    self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                                except:
-                                    pass
-
-                            self.log(f"  ⏭️  Saltando esta entrada...")
-                            self._navigate_to_sale_page()
-                            return
-
-                    else:
-                        # La función del Sheet NO existe en el dropdown - ERROR CRÍTICO
-                        self.log(f"  ✗✗✗ ERROR CRÍTICO: Función '{funcion}' NO coincide con ninguna opción del dropdown ✗✗✗")
-                        self.log(f"  Funciones válidas del evento: {opciones_disponibles}")
-                        self.log(f"  Función en Google Sheet: '{funcion}'")
-
-                        # Cerrar el dropdown
-                        try:
-                            self.driver.execute_script("document.body.click();")
-                            time.sleep(0.3)
-                        except:
-                            pass
-
-                        # Actualizar Sheet con error
-                        if self.sheet:
-                            try:
-                                error_msg = f"ERROR: Función '{funcion}' no válida. Opciones: {', '.join(opciones_disponibles)}"
-                                self.sheet.update_cell(self.current_row, self.get_column_index('Estado'), error_msg)
-                            except:
-                                pass
-
-                        # SKIP esta entrada
-                        self.log(f"  ⏭️  Saltando esta entrada y continuando con la siguiente...")
-                        self._navigate_to_sale_page()
-                        return
-
-                else:
-                    # Si no hay función especificada, usar la primera
-                    self.log("  Sin función especificada, usando primera disponible")
-                    self.wait_and_click(
-                        "//li[contains(@id, 'headlessui-listbox-option')][1]",
-                        timeout=5,
-                        description="primera función"
-                    )
+            # PASO 1: Función (reglas en seleccion.py)
+            if not self._seleccionar_funcion(row_data):
+                self._navigate_to_sale_page()
+                return None
 
             # PASO 2 y 3: Sector y tarifa (reglas en seleccion.py)
             if not self._seleccionar_sector_y_tarifa(row_data):
                 self._navigate_to_sale_page()
                 return None
 
-            # PASO 4: Cantidad (DIFERENTE - Leer y llenar cantidad)
-            cantidad = str(row_data.get('Cantidad', '1'))
-            self.log(f"4. Ingresando cantidad desde Sheet: {cantidad}")
-
-            # Buscar campo de cantidad con ID correcto: items.0.quantity
-            cantidad_llenada = False
-            try:
-                # Buscar el campo con el ID correcto
-                cantidad_input = WebDriverWait(self.driver, 5).until(
-                    EC.presence_of_element_located((By.ID, "items.0.quantity"))
-                )
-
-                # Verificar valor inicial
-                valor_inicial = cantidad_input.get_attribute('value')
-                self.log(f"  Valor inicial en campo: '{valor_inicial}'")
-
-                # Usar JavaScript para establecer el valor directamente (más confiable)
-                self.driver.execute_script(f"arguments[0].value = '{cantidad}';", cantidad_input)
-                # Disparar eventos para que el framework detecte el cambio
-                self.driver.execute_script("arguments[0].dispatchEvent(new Event('input', { bubbles: true }));", cantidad_input)
-                self.driver.execute_script("arguments[0].dispatchEvent(new Event('change', { bubbles: true }));", cantidad_input)
-                time.sleep(0.2)
-
-                # Verificar que el valor se estableció correctamente
-                valor_actual = cantidad_input.get_attribute('value')
-                self.log(f"  Valor establecido: '{valor_actual}' (esperado: '{cantidad}')")
-
-                if valor_actual == cantidad:
-                    self.log(f"  ✓ Cantidad ingresada correctamente: {cantidad}")
-                    cantidad_llenada = True
-                else:
-                    self.log(f"  ✗ Error: No se pudo establecer cantidad correcta (actual: {valor_actual})")
-
-            except Exception as e:
-                self.log(f"  ✗ Error: No se encontró el campo de cantidad - {str(e)}")
-
-            if not cantidad_llenada:
-                self.log(f"  ⚠ ADVERTENCIA: No se pudo establecer la cantidad correcta")
-                self.log(f"  ⚠ Se usará el valor por defecto del sistema")
+            # PASO 4: Cantidad (DIFERENTE: la de la planilla). Si el POS no queda
+            # con esa cantidad la fila NO se emite: antes seguía "con el valor
+            # por defecto", o sea emitía 1 entrada aunque la planilla pidiera más.
+            if not self._poner_cantidad(row_data.get('Cantidad', '1')):
+                self._navigate_to_sale_page()
+                return None
 
             # PASO 5: Click en CONTINUAR (IDÉNTICO A NOMINADOS)
             self.log("5. Haciendo click en Continuar...")
@@ -2055,6 +1681,7 @@ class TicketAutomation:
             processed = 0
             errors = 0
             skipped = 0
+            fallos_de_pagina = 0
             
             for idx, row in enumerate(records, start=2):
                 try:
@@ -2073,6 +1700,7 @@ class TicketAutomation:
                     
                     # Emitir ticket
                     self.ultimo_error = None
+                    self.fallo_de_pagina = False
                     ticket_number = self.emitir_ticket_completo(row, idx)
 
                     if ticket_number == "ERROR_DNI_DUPLICADO":
@@ -2092,6 +1720,15 @@ class TicketAutomation:
                         errors += 1
                         self.log(f"⚠️ Error genérico: ticket_number = {ticket_number}")
                     
+                    # Si la página no es la esperada, a todas las filas les va a
+                    # pasar lo mismo: cortar en vez de marcar error en toda la planilla.
+                    fallos_de_pagina = fallos_de_pagina + 1 if self.fallo_de_pagina else 0
+                    if fallos_de_pagina >= self.MAX_FALLOS_DE_PAGINA:
+                        self.log(f"\n⛔ Se corta el lote: {fallos_de_pagina} filas seguidas fallaron porque "
+                                 f"el POS no muestra el formulario esperado ({self.ultimo_error}).")
+                        self.log("   No es un problema de la planilla. Revisá el diagnóstico de arriba.")
+                        break
+
                     # Pequeña pausa entre emisiones (menos en modo headless)
                     time.sleep(0.5 if self.headless_mode else 1)
                     
@@ -2139,6 +1776,7 @@ class TicketAutomation:
             processed = 0
             errors = 0
             skipped = 0
+            fallos_de_pagina = 0
 
             for idx, row in enumerate(records, start=2):
                 try:
@@ -2163,6 +1801,7 @@ class TicketAutomation:
 
                     # LLAMAR FUNCIÓN INNOMINADA
                     self.ultimo_error = None
+                    self.fallo_de_pagina = False
                     ticket_number = self.emitir_ticket_innominado(row, idx)
 
                     if ticket_number == "ERROR_DNI_DUPLICADO":
@@ -2181,6 +1820,15 @@ class TicketAutomation:
                         worksheet.update_cell(idx, resultado_col, self.ultimo_error or 'Error - No se procesó')
                         errors += 1
                         self.log(f"⚠️ Error genérico: ticket_number = {ticket_number}")
+
+                    # Si la página no es la esperada, a todas las filas les va a
+                    # pasar lo mismo: cortar en vez de marcar error en toda la planilla.
+                    fallos_de_pagina = fallos_de_pagina + 1 if self.fallo_de_pagina else 0
+                    if fallos_de_pagina >= self.MAX_FALLOS_DE_PAGINA:
+                        self.log(f"\n⛔ Se corta el lote: {fallos_de_pagina} filas seguidas fallaron porque "
+                                 f"el POS no muestra el formulario esperado ({self.ultimo_error}).")
+                        self.log("   No es un problema de la planilla. Revisá el diagnóstico de arriba.")
+                        break
 
                     # Pequeña pausa entre emisiones (menos en modo headless)
                     time.sleep(0.5 if self.headless_mode else 1)
@@ -2230,6 +1878,8 @@ class AutomationGUI:
         self.root.geometry("700x800")
         self.automation = None
         self.available_events = []
+        self.conectado = False
+        self.ocupado = False  # Conectando, emitiendo o creando template
         self.credential_manager = CredentialManager()
         self.updater_instance = None
         self.setup_ui()
@@ -2383,54 +2033,86 @@ class AutomationGUI:
             messagebox.showerror("Error", "Ingresá la URL del Google Sheet")
             return
         
+        # Un solo Chrome y una sola operación a la vez. Antes el botón volvía a
+        # habilitarse al terminar de conectar y un segundo click repetía todo el
+        # arranque (cerraba el Chrome recién logueado y abría otro).
+        if self.ocupado:
+            return
+        if self.conectado and not messagebox.askyesno(
+                "Ya está conectado",
+                "La ticketera ya está conectada al POS y a la planilla.\n\n"
+                "¿Cerrar esa sesión y conectar de nuevo?"):
+            return
+        self._set_ocupado(True)
+        self.conectado = False
+
         # Cerrar driver anterior si existe
         if self.automation and self.automation.driver:
-            self.automation.driver.quit()
-        
+            try:
+                self.automation.driver.quit()
+            except Exception:
+                pass
+
         # Crear nueva instancia con headless mode siempre activado para máximo rendimiento
         self.automation = TicketAutomation(headless_mode=True)
         self.automation.log_text = self.log_text
-            
-        self.connect_button.config(state="disabled")
-        
-        thread = threading.Thread(target=self._connect_thread, 
-                                 args=(email, password, sheet_url))
+
+        thread = threading.Thread(target=self._connect_thread,
+                                 args=(self.automation, email, password, sheet_url))
         thread.daemon = True
         thread.start()
-    
-    def _connect_thread(self, email, password, sheet_url):
-        """Thread de conexión"""
+
+    def _set_ocupado(self, ocupado):
+        """Habilita o bloquea TODOS los botones que usan el Chrome. Conectar,
+        emitir nominados, emitir innominados y crear template comparten un
+        único navegador: dos a la vez se pisan (y reconectar en medio de una
+        emisión la corta por la mitad)."""
+        self.ocupado = ocupado
+        listo = self.conectado and not ocupado
+        self.connect_button.config(state="disabled" if ocupado else "normal")
+        self.get_events_button.config(state="normal" if listo else "disabled")
+        con_eventos = "normal" if (listo and self.available_events) else "disabled"
+        for boton in (self.start_button, self.start_innominados_button, self.create_template_button):
+            boton.config(state=con_eventos)
+
+    def _connect_thread(self, automation, email, password, sheet_url):
+        """Thread de conexión. Usa la instancia que recibe, no self.automation,
+        para que nunca maneje el Chrome de otra conexión."""
+        conectado = False
         try:
-            if not self.automation.setup_driver():
+            if not automation.setup_driver():
                 self.root.after(0, lambda: messagebox.showerror("Error", "No se pudo configurar el driver"))
                 return
 
-            if not self.automation.login(email, password):
+            if not automation.login(email, password):
                 self.root.after(0, lambda: messagebox.showerror("Error", "No se pudo hacer login"))
                 return
 
             # Guardar credenciales automáticamente después de login exitoso
             if self.save_credentials_var.get():
                 if self.credential_manager.update_credentials_if_changed(email, password):
-                    self.automation.log("✓ Credenciales guardadas automáticamente")
+                    automation.log("✓ Credenciales guardadas automáticamente")
 
-            if not self.automation.connect_google_sheets(sheet_url):
+            if not automation.connect_google_sheets(sheet_url):
                 self.root.after(0, lambda: messagebox.showerror("Error", "No se pudo conectar a Google Sheets"))
                 return
 
-            self.automation.log("✓ Sistemas conectados exitosamente")
-            self.automation.log("Obteniendo eventos automáticamente...")
-
-            # Obtener eventos automáticamente después del login exitoso
-            self.root.after(0, self.get_events)
-
-            self.root.after(0, lambda: self.get_events_button.config(state="normal"))
+            automation.log("✓ Sistemas conectados exitosamente")
+            automation.log("Obteniendo eventos automáticamente...")
+            conectado = True
 
         except Exception as e:
-            self.automation.log(f"Error: {str(e)}")
+            automation.log(f"Error: {str(e)}")
             self.root.after(0, lambda: messagebox.showerror("Error", str(e)))
         finally:
-            self.root.after(0, lambda: self.connect_button.config(state="normal"))
+            self.root.after(0, lambda: self._fin_conexion(conectado))
+
+    def _fin_conexion(self, conectado):
+        """En el hilo de la interfaz: lista los eventos y libera los botones."""
+        self.conectado = conectado
+        if conectado:
+            self.get_events()  # Deja el DOM del dashboard leído antes de habilitar nada
+        self._set_ocupado(False)
     
     def get_events(self):
         """Obtiene y muestra los eventos disponibles"""
@@ -2441,13 +2123,11 @@ class AutomationGUI:
             for event in self.available_events:
                 self.event_listbox.insert(tk.END, f"{event['name']} (ID: {event['id']})")
 
-            self.start_button.config(state="normal")
-            self.start_innominados_button.config(state="normal")
-            self.create_template_button.config(state="normal")
             self.automation.log(f"✓ {len(self.available_events)} eventos encontrados")
             self.automation.log("Seleccioná un evento y dale a 'Iniciar Emisión Nominados', 'Iniciar Emisión Innominados' o 'Crear Template Sheet'")
         else:
             messagebox.showwarning("Advertencia", "No se encontraron eventos")
+        self._set_ocupado(self.ocupado)
     
     def start_processing(self):
         """Inicia el procesamiento de tickets"""
@@ -2458,10 +2138,11 @@ class AutomationGUI:
         
         selected_index = selection[0]
         selected_event = self.available_events[selected_index]
+        if self.ocupado:
+            return
         self.automation.selected_event = selected_event
-        
-        self.start_button.config(state="disabled")
-        
+        self._set_ocupado(True)
+
         thread = threading.Thread(target=self._process_thread, 
                                  args=(selected_event,))
         thread.daemon = True
@@ -2471,13 +2152,7 @@ class AutomationGUI:
         """Thread de procesamiento"""
         try:
             # Ir a la página de emisión del evento
-            self.automation.driver.get(f"https://pos.buenalive.com/events/{selected_event['id']}/sale")
-
-            # Esperar que la página de emisión esté lista
-            WebDriverWait(self.automation.driver, 10).until(
-                EC.presence_of_element_located((By.XPATH,
-                    "//button[contains(@id, 'headlessui-listbox-button')] | //input | //form"))
-            )
+            self.automation._navigate_to_sale_page()
 
             # Procesar tickets nominados
             self.automation.process_nominadas()
@@ -2488,7 +2163,7 @@ class AutomationGUI:
             self.automation.log(f"Error crítico: {str(e)}")
             self.root.after(0, lambda: messagebox.showerror("Error", f"Error crítico: {str(e)}"))
         finally:
-            self.root.after(0, lambda: self.start_button.config(state="normal"))
+            self.root.after(0, lambda: self._set_ocupado(False))
 
     def start_processing_innominados(self):
         """Inicia el procesamiento de tickets innominados"""
@@ -2499,9 +2174,10 @@ class AutomationGUI:
 
         selected_index = selection[0]
         selected_event = self.available_events[selected_index]
+        if self.ocupado:
+            return
         self.automation.selected_event = selected_event
-
-        self.start_innominados_button.config(state="disabled")
+        self._set_ocupado(True)
 
         thread = threading.Thread(target=self._process_thread_innominados,
                                  args=(selected_event,))
@@ -2512,13 +2188,7 @@ class AutomationGUI:
         """Thread de procesamiento de innominados"""
         try:
             # Ir a la página de emisión del evento
-            self.automation.driver.get(f"https://pos.buenalive.com/events/{selected_event['id']}/sale")
-
-            # Esperar que la página de emisión esté lista
-            WebDriverWait(self.automation.driver, 10).until(
-                EC.presence_of_element_located((By.XPATH,
-                    "//button[contains(@id, 'headlessui-listbox-button')] | //input | //form"))
-            )
+            self.automation._navigate_to_sale_page()
 
             # Procesar tickets INNOMINADOS
             self.automation.process_innominadas()
@@ -2529,7 +2199,7 @@ class AutomationGUI:
             self.automation.log(f"Error crítico innominados: {str(e)}")
             self.root.after(0, lambda: messagebox.showerror("Error", f"Error crítico: {str(e)}"))
         finally:
-            self.root.after(0, lambda: self.start_innominados_button.config(state="normal"))
+            self.root.after(0, lambda: self._set_ocupado(False))
 
     def create_template_dialog(self):
         """Show dialog to create a Google Sheet template for the selected event"""
@@ -2552,7 +2222,9 @@ class AutomationGUI:
         if not sheet_name:
             return
 
-        self.create_template_button.config(state="disabled")
+        if self.ocupado:
+            return
+        self._set_ocupado(True)
         self.automation.log(f"\nCreando template para '{selected_event['name']}'...")
 
         thread = threading.Thread(
@@ -2566,12 +2238,7 @@ class AutomationGUI:
         try:
             # Navigate to the event's sale page to extract options
             self.automation.selected_event = selected_event
-            self.automation.driver.get(f"https://pos.buenalive.com/events/{selected_event['id']}/sale")
-
-            WebDriverWait(self.automation.driver, 10).until(
-                EC.presence_of_element_located((By.XPATH,
-                    "//button[contains(@id, 'headlessui-listbox-button')] | //input | //form"))
-            )
+            self.automation._navigate_to_sale_page()
 
             # Extract dropdown options from the page
             event_options = self.automation.extract_event_options()
@@ -2601,7 +2268,7 @@ class AutomationGUI:
             self.automation.log(f"Error creando template: {str(e)}")
             self.root.after(0, lambda: messagebox.showerror("Error", f"Error creando template: {str(e)}"))
         finally:
-            self.root.after(0, lambda: self.create_template_button.config(state="normal"))
+            self.root.after(0, lambda: self._set_ocupado(False))
 
     def check_for_updates_silently(self):
         """Check for updates on startup without blocking UI"""

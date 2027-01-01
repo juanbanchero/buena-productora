@@ -9,7 +9,17 @@ Single-purpose Python application that combines web automation, credential manag
 ## Module Structure
 - `main.py` - Main application with GUI and automation core
 - `credential_manager.py` - Secure credential storage and encryption
-- `seleccion.py` - Cómo una fila de la planilla elige Sector y Valor (tarifa) en el POS: texto normalizado, exacta primero, nunca "la primera opción". Tests en `tests/` (`python -m unittest discover -s tests`)
+- `seleccion.py` - Todo lo que la ticketera sabe del formulario de venta del POS, sin Selenium: los XPath de los desplegables (`XPATH_*`, por rol ARIA y no por id), dónde está cada uno (`ubicar_desplegable`) y cómo una fila de la planilla elige Función, Sector, Valor (tarifa) y Tipo de documento: texto normalizado, exacta primero, nunca "la primera opción"
+- `tests/` - `python -m unittest discover -s tests`. `test_seleccion.py` y `test_desplegables.py` no necesitan nada instalado (son los que corre el CI). `test_pos_dom.py` corre el código real con Chrome contra `tests/fixtures/pos_venta.html`, una maqueta del formulario del POS (nuevo y viejo); `test_lote.py` y `test_gui_botones.py` prueban el corte de lote y los botones. Estos tres necesitan las dependencias (`venv`) y se saltean si faltan
+
+## Cuando el POS cambia
+
+El POS es una web de terceros y cambia sin aviso (migración de frontend del 20-25/12/2026: ids de los desplegables, `<li>` → `<div role="option">`, la tarifa elige en `mousedown`, Cantidad pasó a ser un input controlado por React). Qué hace la ticketera:
+
+- Cada paso del formulario **confirma** que el POS quedó con lo pedido (función, sector, tarifa, cantidad, tipo de documento). Si no, la fila falla con el motivo en `Resultado`; nunca sigue "con lo que haya".
+- Si falta algo del formulario (`PaginaInesperada`), el log dice qué había en la página (URL, desplegables con su id y valor, etiquetas, botones) y guarda captura + HTML + resumen en `~/TicketeraBuena-diagnostico/`. Con 3 filas seguidas así, corta el lote.
+- El bundle del POS es público: `curl https://pos.buenalive.com/` y sus `/assets/*.js` (sin sesión) alcanzan para ver cómo renderiza el formulario (`Sale-*.js`, `lib-*.js`). Así se diagnosticó la migración.
+- Publicar: merge a `main` y `git tag vX.Y.Z && git push origin vX.Y.Z`. El workflow `Build and Release` arma el `.dmg` y el instalador de Windows y crea el release; la app avisa sola de la versión nueva.
 - `credentials.json` - Google Sheets API credentials
 - `sessions/` - Claude Code session management
 
