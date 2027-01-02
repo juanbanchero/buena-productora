@@ -13,7 +13,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from seleccion import (  # noqa: E402
     CAMPO_FUNCION, CAMPO_SECTOR, CAMPO_TIPO_DOCUMENTO, SeleccionError,
-    elegir_exacta, elegir_funcion, fechas_coinciden, normalizar, normalizar_fecha,
+    elegir_exacta, elegir_forma_de_pago, elegir_funcion, elegir_tipo_documento,
+    fechas_coinciden, normalizar, normalizar_fecha, numero_de_compra,
     ubicar_desplegable)
 
 NNBSP, NBSP = '\u202f', '\u00a0'
@@ -163,6 +164,67 @@ class TestTipoDeDocumento(unittest.TestCase):
         with self.assertRaises(SeleccionError) as ctx:
             elegir_exacta('', self.TIPOS, 'Tipo de documento')
         self.assertIn('no tiene Tipo de documento', str(ctx.exception))
+
+    def test_evento_que_no_acepta_el_tipo_lo_dice_sin_vueltas(self):
+        # 1/1/2027, evento de Uruguay: la planilla decía DNI
+        uruguay = ['CI', 'Pasaporte', 'Otro']
+        with self.assertRaises(SeleccionError) as ctx:
+            elegir_tipo_documento('DNI', uruguay)
+        self.assertEqual(
+            str(ctx.exception),
+            "Este evento no acepta el tipo de documento 'DNI': el POS ofrece CI, Pasaporte, Otro. "
+            "Corregí la columna 'Tipo' de la fila")
+        self.assertEqual(elegir_tipo_documento('ci', uruguay), 0)
+        with self.assertRaises(SeleccionError) as ctx:
+            elegir_tipo_documento('', uruguay)
+        self.assertIn('no tiene Tipo de documento', str(ctx.exception))
+
+
+class TestFormaDePago(unittest.TestCase):
+    """Pantalla "Forma de pago": la ticketera paga con Cortesía o no paga."""
+    FORMAS = ['Débito', 'Crédito', 'Efectivo', 'Transferencia bancaria', 'Cortesía']
+
+    def test_cortesia(self):
+        self.assertEqual(elegir_forma_de_pago('Cortesía', self.FORMAS), 4)
+
+    def test_sin_tilde_o_con_otro_espaciado(self):
+        self.assertEqual(elegir_forma_de_pago('Cortesía', ['Efectivo', ' CORTESIA\u00a0']), 1)
+
+    def test_gateway_con_nombre_propio(self):
+        self.assertEqual(elegir_forma_de_pago('Cortesía', ['Efectivo', 'Cortesía Buena']), 1)
+
+    def test_la_exacta_gana_sobre_la_que_la_contiene(self):
+        self.assertEqual(elegir_forma_de_pago('Cortesía', ['Cortesía sponsors', 'Cortesía']), 1)
+
+    def test_si_no_esta_no_elige_otra(self):
+        with self.assertRaises(SeleccionError) as ctx:
+            elegir_forma_de_pago('Cortesía', self.FORMAS[:4])
+        self.assertIn("no ofrece la forma de pago 'Cortesía'", str(ctx.exception))
+        self.assertIn('Débito, Crédito, Efectivo, Transferencia bancaria', str(ctx.exception))
+
+    def test_evento_sin_formas_de_pago(self):
+        with self.assertRaises(SeleccionError) as ctx:
+            elegir_forma_de_pago('Cortesía', [])
+        self.assertIn('Ofrece: ninguna', str(ctx.exception))
+
+    def test_dos_que_la_contienen_no_adivina(self):
+        with self.assertRaises(SeleccionError) as ctx:
+            elegir_forma_de_pago('Cortesía', ['Cortesía A', 'Cortesía B'])
+        self.assertIn('más de una', str(ctx.exception))
+
+
+class TestNumeroDeCompra(unittest.TestCase):
+    def test_el_del_resumen_de_compra(self):
+        self.assertEqual(numero_de_compra('#48213'), '#48213')
+        self.assertEqual(numero_de_compra(' # 48213 '), '#48213')
+
+    def test_el_encabezado_del_pago_no_es_un_ticket(self):
+        # "Compra: #48213" está en la página desde que se reserva
+        self.assertIsNone(numero_de_compra('Compra: #48213'))
+
+    def test_otros_textos(self):
+        for texto in ['', None, '#', '48213', '#2 de 2', 'Cortesía - $ 0,00 + $ 0,00 #2']:
+            self.assertIsNone(numero_de_compra(texto), texto)
 
 
 if __name__ == '__main__':

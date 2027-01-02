@@ -104,6 +104,46 @@ class TestCorteDeLote(unittest.TestCase):
         self.auto.process_innominadas()
         self.assertEqual(self.intentos, 3)
 
+    # El paso de pago: cada fila que lo intenta deja una reserva tomada en el
+    # POS, así que lo que es del evento o del POS corta en la primera.
+    def falla_el_pago(self, fila, idx):
+        self.intentos += 1
+        self.auto.ultimo_error = ("Error - El POS no ofrece la forma de pago 'Cortesía' en este "
+                                  "evento. Ofrece: Efectivo. La reserva #5001 quedó sin pagar en el POS")
+        self.auto.fallo_de_pagina = True
+        self.auto.cortar_lote = True
+        return None
+
+    def test_falla_del_paso_de_pago_corta_en_la_primera_fila(self):
+        self.auto.emitir_ticket_completo = self.falla_el_pago
+        self.auto.process_nominadas()
+        self.assertEqual(self.intentos, 1)  # no 3: serían 3 reservas sin pagar
+        self.assertEqual(len(self.resultados()), 1)
+        self.assertIn("La reserva #5001 quedó sin pagar", self.resultados()[0])
+        self.assertIn('Se corta el lote en la fila 2: falló el paso de pago', '\n'.join(self.registro))
+
+    def test_falla_del_paso_de_pago_corta_tambien_en_innominados(self):
+        self.auto.emitir_ticket_innominado = self.falla_el_pago
+        self.auto.process_innominadas()
+        self.assertEqual(self.intentos, 1)
+
+    def test_el_corte_no_queda_pegado_para_el_lote_siguiente(self):
+        self.auto.emitir_ticket_completo = self.falla_el_pago
+        self.auto.process_nominadas()
+        self.auto.emitir_ticket_completo = lambda fila, idx: f'#{idx}'
+        self.auto.sheet.escrito.clear()
+        self.auto.process_nominadas()
+        self.assertEqual(self.resultados(), ['Procesado'] * 10)
+
+    def test_pago_rechazado_de_una_fila_no_corta(self):
+        def emitir(fila, idx):
+            self.intentos += 1
+            self.auto.ultimo_error = "Error - El POS no aceptó el pago: El pago fue rechazado"
+            return None
+        self.auto.emitir_ticket_completo = emitir
+        self.auto.process_nominadas()
+        self.assertEqual(self.intentos, 10)
+
 
 @unittest.skipIf(FALTA, FALTA)
 class TestAvisoEnResultado(TestCorteDeLote):
