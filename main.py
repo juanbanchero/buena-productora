@@ -120,6 +120,12 @@ class TicketAutomation:
         # la primera vez en este lote. Ver _seleccionar_sector_y_tarifa.
         self.tarifas_iguales_vistas = {}
         self.diagnosticos_guardados = 0
+        # False si la fila anterior falló y no se pudo recargar la página de
+        # venta: la siguiente tiene que recargarla antes de empezar.
+        self.venta_limpia = True
+        # La última fila falló en el paso de pago por algo del evento o del
+        # POS (no de la fila): process_* corta el lote. Ver _fallar_pago.
+        self.cortar_lote = False
         
     def setup_driver(self):
         """Configura el driver de Chrome con optimizaciones de performance"""
@@ -306,17 +312,24 @@ class TicketAutomation:
             self.log(f"Detalle: {traceback.format_exc()}")
             return False
 
+    def _url_venta(self):
+        """URL de la página de venta del evento elegido (None si no hay)."""
+        if not self.selected_event:
+            return None
+        return f"https://pos.buenalive.com/events/{self.selected_event['id']}/sale"
+
     def _navigate_to_sale_page(self):
         """Abre la página de emisión del evento elegido y espera el formulario.
 
         Devuelve True si el formulario (sus desplegables) apareció; False si no
         hay evento, la navegación falló o la página no mostró el formulario.
         """
-        if not self.selected_event:
+        url = self._url_venta()
+        if not url:
             self.log("⚠ No hay evento seleccionado para navegar")
             return False
         try:
-            self.driver.get(f"https://pos.buenalive.com/events/{self.selected_event['id']}/sale")
+            self.driver.get(url)
         except Exception as e:
             self.log(f"⚠ Error navegando a página de emisión: {str(e)[:120]}")
             return False
@@ -785,7 +798,9 @@ class TicketAutomation:
                 element.click()
             return True
         except TimeoutException:
-            self.log(f"  ⚠ No se encontró {description}, intentando continuar...")
+            # Quien llama decide: los pasos que el POS muestra solo a veces
+            # (los "Omitir") siguen; los obligatorios fallan la fila ahí.
+            self.log(f"  · No apareció {description}")
             return False
         except Exception as e:
             self.log(f"  ⚠ Error clickeando {description}: {str(e)}")
@@ -811,50 +826,21 @@ class TicketAutomation:
             self.log(f"  ⚠ Error en {description}: {str(e)}")
             return False
 
-    def check_duplicate_dni_error_fast(self):
-        """Detecta error DNI duplicado con JavaScript rápido y recupera automáticamente"""
-        try:
-            # JavaScript más rápido que XPath para detectar el error
-            js_check = """
-            var alerts = document.querySelectorAll('div[role="alert"]');
-            for (var i = 0; i < alerts.length; i++) {
-                if (alerts[i].textContent.includes('duplicatedDocuments')) {
-                    return true;
-                }
-            }
-            return false;
-            """
-
-            # Verificar inmediatamente después de click
-            for attempt in range(4):  # 4 intentos de 0.5s = 2 segundos total
-                if self.driver.execute_script(js_check):
-                    self.log(f"⚠️ DNI duplicado detectado (intento {attempt + 1}) - regresando a página de emisión")
-
-                    # RECUPERACIÓN: Navegar directamente a página de emisión
-                    if self._navigate_to_sale_page():
-                        self.log("  ✓ Página de emisión lista para siguiente ticket")
-
-                    return True
-                time.sleep(0.5)
-
-            return False
-        except Exception as e:
-            self.log(f"Error en verificación rápida: {str(e)}")
-            return False
-
-
     # Filas seguidas con la página distinta a la esperada antes de cortar el lote
     MAX_FALLOS_DE_PAGINA = 3
 
-    def _fallar_fila(self, motivo, pagina_inesperada=None):
+    def _fallar_fila(self, motivo, pagina_inesperada=None, diagnostico=None):
         """Deja el motivo para que process_* lo escriba en 'Resultado'. Con
         `pagina_inesperada` (una etiqueta corta) además guarda el diagnóstico
-        de la página: el problema no es la fila sino lo que muestra el POS."""
+        de la página: el problema no es la fila sino lo que muestra el POS.
+        Con `diagnostico` lo guarda igual, pero la falla sigue siendo de la
+        fila (no cuenta para cortar el lote)."""
         self.ultimo_error = motivo
         self.log(f"  ✗ {motivo}")
         if pagina_inesperada:
             self.fallo_de_pagina = True
-            self._guardar_diagnostico(pagina_inesperada)
+        if pagina_inesperada or diagnostico:
+            self._guardar_diagnostico(pagina_inesperada or diagnostico)
         self.log("  ⏭️  Saltando esta entrada...")
         return False
 
@@ -873,9 +859,15 @@ class TicketAutomation:
                 haspopup: e.getAttribute('aria-haspopup'), deshabilitado: e.disabled === true,
                 texto: t(e) || e.value || ''})),
             opciones_abiertas: q('[role=option]').map(t).slice(0, 40),
+            formas_de_pago: q('[role=radio]').map(e => t(e)
+                + (e.getAttribute('aria-checked') === 'true' ? ' [elegida]' : '')
+                + (e.getAttribute('aria-disabled') === 'true' ? ' [deshabilitada]' : '')
+                + ' <' + e.tagName.toLowerCase() + '>').slice(0, 30),
+            campos: q('input, textarea').map(e => e.name || e.id).filter(Boolean).slice(0, 30),
             etiquetas: q('label').map(t).filter(Boolean).slice(0, 30),
-            botones: q('button').map(t).filter(Boolean).slice(0, 30),
-            titulos: q('h1, h2, h3').map(t).filter(Boolean).slice(0, 10),
+            botones: q('button').filter(t).map(e => t(e) + (e.disabled ? ' [deshabilitado]' : ''))
+                .slice(0, 30),
+            titulos: q('h1, h2, h3, header p').map(t).filter(Boolean).slice(0, 10),
             alertas: q('[role=alert]').map(t).filter(Boolean).slice(0, 10),
         };"""
 
@@ -895,6 +887,10 @@ class TicketAutomation:
                 self.log(f"  Opciones abiertas: {info['opciones_abiertas']}")
             self.log(f"  Etiquetas: {info['etiquetas']}")
             self.log(f"  Botones: {info['botones']}")
+            if info['formas_de_pago']:
+                self.log(f"  Formas de pago: {info['formas_de_pago']}")
+            if info['campos']:
+                self.log(f"  Campos: {info['campos']}")
             if info['titulos']:
                 self.log(f"  Títulos: {info['titulos']}")
             if info['alertas']:
@@ -1002,6 +998,7 @@ class TicketAutomation:
                         raise PaginaInesperada(f"No se encontró el selector de {nombre}")
                     if boton.is_enabled():
                         if boton.get_attribute('aria-expanded') != 'true':
+                            self._cerrar_otros_desplegables()
                             self.driver.execute_script("arguments[0].click();", boton)
                         break
                     problema = f"El selector de {nombre} está deshabilitado"
@@ -1010,11 +1007,41 @@ class TicketAutomation:
                 if time.time() >= fin:
                     raise PaginaInesperada(problema)
                 time.sleep(0.2)
-            opciones, textos = self._leer_opciones(seleccion.XPATH_OPCION_DESPLEGABLE, timeout=3)
+            opciones, textos = self._leer_opciones(self._xpath_opciones_de(boton), timeout=3)
             if opciones:
                 return opciones, textos
             problema = f"El selector de {nombre} no mostró opciones"
         raise PaginaInesperada(problema)
+
+    def _cerrar_otros_desplegables(self):
+        """Antes de abrir un desplegable, cierra el que haya quedado abierto."""
+        try:
+            if self.driver.execute_script(
+                    "return !!document.querySelector("
+                    "'button[aria-haspopup=listbox][aria-expanded=true]')"):
+                self._cerrar_desplegables()
+        except Exception:
+            pass
+
+    def _xpath_opciones_de(self, boton):
+        """XPath de las opciones del desplegable que abrió `boton` y de ningún
+        otro. Headless UI deja en el botón abierto aria-controls = id de SU
+        lista; sin eso, XPATH_OPCION_DESPLEGABLE trae todas las opciones
+        abiertas de la página, y con la lista de Función todavía abierta
+        "Opciones de Sector" salía con la función adentro (1/1/2027).
+        Si el botón no lo tiene (POS viejo), vale el XPath general."""
+        fin = time.time() + 1
+        while True:
+            try:
+                lista = boton.get_attribute('aria-controls') or ''
+            except StaleElementReferenceException:
+                lista = ''
+            if lista and "'" not in lista:
+                return (f"//*[@id='{lista}']//*[(@role='option' or "
+                        f"contains(@id, 'headlessui-listbox-option-'))]")
+            if time.time() >= fin:
+                return seleccion.XPATH_OPCION_DESPLEGABLE
+            time.sleep(0.1)
 
     def _elegir_en_desplegable(self, nombre, campo, elegir):
         """Abre el desplegable `campo`, elige la opción que indica
@@ -1249,494 +1276,450 @@ class TicketAutomation:
                                      pagina_inesperada='Tarifa')
         return True
 
+    # ------------------------------------------------------------------
+    # Emisión de una fila
+    # ------------------------------------------------------------------
+
     def emitir_ticket_completo(self, row_data, row_number):
-        """Proceso completo de emisión de ticket siguiendo el flujo exacto"""
-        start_time = time.time()  # Inicio del timer de performance
-        try:
-            self.log(f"\n=== Procesando fila {row_number}: {row_data.get('Nombre')} {row_data.get('Apellido')} ===")
-
-            # Set current row for error handling
-            self.current_row = row_number
-
-            # PASO 1: Función (reglas en seleccion.py)
-            if not self._seleccionar_funcion(row_data):
-                self._navigate_to_sale_page()
-                return None
-
-            # PASO 2 y 3: Sector y tarifa (reglas en seleccion.py)
-            if not self._seleccionar_sector_y_tarifa(row_data):
-                self._navigate_to_sale_page()
-                return None
-
-            # PASO 4: Cantidad (siempre 1, ya viene por defecto)
-            self.log("4. Cantidad: 1 (default)")
-            
-            # PASO 5: Click en CONTINUAR antes de cargar asistentes
-            self.log("5. Haciendo click en Continuar...")
-            continuar_clicked = self.wait_and_click(
-                "//button[@type='submit' and contains(., 'Continuar') and contains(@class, 'self-end')]",
-                timeout=5,
-                description="botón Continuar"
-            )
-            
-            if not continuar_clicked:
-                # Intentar con otro selector
-                self.wait_and_click(
-                    "//button[contains(@class, 'bg-primary-600') and contains(., 'Continuar')]",
-                    timeout=3,
-                    description="botón Continuar alternativo"
-                )
-
-            # PASO 6: Cargar asistentes
-            self.log("6. Cargando asistentes...")
-            cargar_asistentes = self.wait_and_click(
-                "//button[contains(., 'Cargar asistentes')]",
-                description="botón cargar asistentes"
-            )
-            
-            if cargar_asistentes:
-                # Llenar datos del asistente
-                nombre = str(row_data.get('Nombre', ''))
-                apellido = str(row_data.get('Apellido', ''))
-
-                # Limpiar DNI: solo letras y números (soporta pasaportes alfanuméricos)
-                # Convertir a string primero (Google Sheets puede devolver números como int)
-                dni_raw = str(row_data.get('DNI', ''))
-                dni = re.sub(r'[^a-zA-Z0-9]', '', dni_raw)
-                if dni != dni_raw:
-                    self.log(f"  DNI limpiado: '{dni_raw}' → '{dni}'")
-
-                # Leer tipo de documento del Sheet (DNI, CI, Pasaporte, Otro)
-                tipo_documento = str(row_data.get('Tipo', 'DNI')).strip()
-
-                # PASO 6b: Seleccionar tipo de documento
-                self.log(f"6b. Seleccionando tipo de documento del Sheet: {tipo_documento}")
-
-                # Sin tipo de documento válido la fila NO se emite (evita emitir
-                # documentación con un tipo que no es el de la persona).
-                elegido = self._seleccionar_en(
-                    'tipo de documento', seleccion.CAMPO_TIPO_DOCUMENTO,
-                    lambda textos: seleccion.elegir_exacta(tipo_documento, textos, 'Tipo de documento'))
-                if elegido is None:
-                    self._navigate_to_sale_page()
-                    return None
-                self.log(f"  ✓ Tipo de documento seleccionado: {elegido}")
-
-                self.wait_and_send_keys("holders.0.firstName", nombre, description="nombre")
-                self.wait_and_send_keys("holders.0.lastName", apellido, description="apellido")
-                self.wait_and_send_keys("holders.0.documentNumber", dni, description="DNI")
-                
-                # PASO 7: Guardar asistentes
-                self.log("7. Guardando asistentes...")
-                self.wait_and_click(
-                    "//button[@type='submit' and contains(., 'Guardar asistentes')]",
-                    description="guardar asistentes"
-                )
-
-
-            # PASO 8: Omitir (si aparece)
-            self.log("8. Buscando botón Omitir...")
-            self.wait_and_click(
-                "//button[contains(., 'Omitir')]",
-                timeout=3,
-                description="omitir"
-            )
-
-            # PASO 9: Seleccionar Quentro
-            self.log("9. Seleccionando Quentro...")
-            self.wait_and_click(
-                "//button[contains(@class, 'group') and contains(., 'Quentro')]",
-                description="Quentro"
-            )
-
-            # PASO 10: Seleccionar enviar por email
-            self.log("10. Seleccionando enviar por email...")
-            self.wait_and_click(
-                "//button[contains(@class, 'group') and contains(., 'Enviar por email')]",
-                description="enviar por email"
-            )
-            # PASO 11: Ingresar email y continuar
-            email = str(row_data.get('Mail', ''))
-            if email:
-                self.log(f"11. Ingresando email: {email}")
-                self.wait_and_send_keys("email", email, description="email")
-
-                # Click en Continuar después del email
-                self.log("11b. Haciendo click en Continuar después del email...")
-                continuar_email = self.wait_and_click(
-                    "//button[@type='submit' and contains(., 'Continuar') and contains(@class, 'self-end')]",
-                    timeout=5,
-                    description="botón Continuar después de email"
-                )
-                
-                if not continuar_email:
-                    # Intentar selector alternativo
-                    self.wait_and_click(
-                        "//button[@type='submit' and contains(@class, 'bg-primary-600') and contains(., 'Continuar')]",
-                        timeout=3,
-                        description="botón Continuar alternativo"
-                    )
-
-                # Esperar a que cargue la siguiente sección
-                time.sleep(1)
-
-                # PASO 12: Omitir (si aparece nuevamente)
-                self.log("12. Buscando segundo botón Omitir...")
-                self.wait_and_click(
-                    "//div[contains(@class, 'border-t')]//button[@type='button' and contains(., 'Omitir')]",
-                    timeout=5,
-                    description="omitir pequeño"
-                )
-            
-            # PASO 13: Reservar entradas
-            self.log("13. Reservando entradas...")
-            reservar = self.wait_and_click(
-                "//button[contains(., 'Reservar entradas')]",
-                description="reservar entradas"
-            )
-            
-            if not reservar:
-                self.wait_and_click(
-                    "//button[contains(@class, 'bg-primary-600') and contains(@class, 'text-base')]",
-                    description="botón principal"
-                )
-
-            # VERIFICAR ERROR DNI DUPLICADO INMEDIATAMENTE (antes de esperar carga)
-            if self.check_duplicate_dni_error_fast():
-                self.log("⚠️ DNI DUPLICADO detectado - marcando error y continuando con siguiente ticket")
-                return "ERROR_DNI_DUPLICADO"
-
-            # Solo si no hay error, esperar que aparezcan las opciones de pago
-            try:
-                WebDriverWait(self.driver, 10).until(
-                    EC.presence_of_element_located((By.XPATH,
-                        "//div[@role='radiogroup'] | //button[@type='submit' and contains(., 'Pagar')]"))
-                )
-                self.log("✓ Opciones de pago cargadas correctamente")
-                time.sleep(0.5)  # Micro-delay para estabilización
-            except TimeoutException:
-                self.log("⚠ Opciones de pago tardaron en cargar")
-
-            # PASO 14: Seleccionar Cortesía como forma de pago si está disponible
-            # (aplica para cualquier tarifa de $0, no solo las que se llaman "Cortesía")
-            try:
-                cortesia_radio = self.driver.find_elements(By.XPATH,
-                    "//div[@role='radiogroup']//p[text()='Cortesía']/ancestor::div[@role='radio']")
-                if cortesia_radio:
-                    self.log("14. Seleccionando Cortesía como forma de pago...")
-                    cortesia_seleccionada = self.wait_and_click(
-                        "//div[@role='radiogroup']//p[text()='Cortesía']/ancestor::div[@role='radio']",
-                        timeout=5,
-                        description="botón radio Cortesía"
-                    )
-                    if cortesia_seleccionada:
-                        self.log("  ✓ Cortesía seleccionada exitosamente")
-                    else:
-                        self.log("  ⚠ No se pudo seleccionar Cortesía, continuando...")
-                else:
-                    self.log("14. No se encontró opción Cortesía (pago normal)")
-            except Exception:
-                self.log("14. No se encontró opción Cortesía (pago normal)")
-
-            # PASO 15: Pagar
-            self.log("15. Confirmando pago...")
-            pagar = self.wait_and_click(
-                "//button[@type='submit' and contains(., 'Pagar')]",
-                description="pagar"
-            )
-            
-            if not pagar:
-                self.wait_and_click(
-                    "//button[contains(@class, 'bg-primary-600') and (contains(., 'Confirmar') or contains(., 'Finalizar'))]",
-                    description="confirmar/finalizar"
-                )
-            
-            # PASO 16: Esperar confirmación y capturar número de ticket
-            # Esperar que aparezca el número de ticket (en lugar de sleep de 5 segundos)
-            try:
-                WebDriverWait(self.driver, 10).until(
-                    EC.presence_of_element_located((By.XPATH,
-                        "//p[contains(@class, 'text-gray-500') and contains(text(), '#')] | "
-                        "//span[contains(text(), '#')] | "
-                        "//div[contains(text(), '#')] | "
-                        "//*[contains(@class, 'text-sm') and contains(text(), '#')]"))
-                )
-            except TimeoutException:
-                self.log("  ⚠ No se detectó número de ticket rápidamente")
-
-            # PASO 16: Capturar número de ticket
-            self.log("16. Capturando número de ticket...")
-            ticket_number = self.capture_ticket_number()
-            
-            if ticket_number:
-                duration = time.time() - start_time
-                self.log(f"✓ Ticket generado: {ticket_number}")
-                self.log(f"⏱️ TICKET {ticket_number} EMITIDO EN {duration:.1f} SEGUNDOS")
-
-                # PASO 17: Realizar otra venta
-                self.log("17. Preparando siguiente venta...")
-                self.wait_and_click(
-                    "//button[contains(., 'Realizar otra venta')]",
-                    timeout=5,
-                    description="realizar otra venta"
-                )
-
-                return ticket_number
-            else:
-                self.log("✗ No se pudo capturar el número de ticket")
-                self._navigate_to_sale_page()
-                return None
-
-        except Exception as e:
-            self.log(f"✗ Error en emisión: {str(e)}")
-            self._navigate_to_sale_page()
-            return None
+        """Emite una fila NOMINADA (una entrada con los datos del asistente).
+        Devuelve el número de compra ('#123'), "ERROR_DNI_DUPLICADO" o None si
+        la fila falló (el motivo queda en self.ultimo_error)."""
+        self.log(f"\n=== Procesando fila {row_number}: {row_data.get('Nombre')} {row_data.get('Apellido')} ===")
+        return self._emitir_fila(self._venta_nominada, row_data, row_number)
 
     def emitir_ticket_innominado(self, row_data, row_number):
-        """Proceso completo de emisión de ticket innominado (sin datos personales)"""
-        start_time = time.time()  # Inicio del timer de performance
+        """Emite una fila INNOMINADA (N entradas sin datos personales). Devuelve
+        lo mismo que emitir_ticket_completo."""
+        self.log(f"\n=== Procesando INNOMINADO fila {row_number} ===")
+        return self._emitir_fila(self._venta_innominada, row_data, row_number)
+
+    def _emitir_fila(self, venta, row_data, row_number):
+        """Corre `venta` sobre un formulario de venta VACÍO y, si la fila no se
+        emitió, vuelve a cargar la página: lo que quedó a medias (una tarifa
+        elegida, los asistentes abiertos, la pantalla de pago de una reserva
+        sin pagar) no lo tiene que heredar la fila siguiente."""
+        inicio = time.time()
+        self.current_row = row_number
+        resultado = None
         try:
-            self.log(f"\n=== Procesando INNOMINADO fila {row_number} ===")
+            if self._empezar_venta_limpia():
+                resultado = venta(row_data)
+        except Exception as e:
+            self.log(f"✗ Error en emisión: {str(e)}")
+            if not self.ultimo_error:
+                self.ultimo_error = f"Error - {str(e)[:80]}"
+        if resultado and resultado != "ERROR_DNI_DUPLICADO":
+            self.log(f"⏱️ TICKET {resultado} EMITIDO EN {time.time() - inicio:.1f} SEGUNDOS")
+        else:
+            self.venta_limpia = self._navigate_to_sale_page()
+        return resultado
 
-            # Set current row for error handling
-            self.current_row = row_number
+    # Foto de la página de venta en UNA llamada a JavaScript. Con el implicit
+    # wait de 5 s, preguntar con find_elements por algo que no está tarda 5 s;
+    # así se puede mirar varias veces por segundo qué pantalla muestra el POS.
+    _JS_VENTA = """
+        const t = e => (e.textContent || '').replace(/\\s+/g, ' ').trim();
+        const q = sel => [...document.querySelectorAll(sel)];
+        const botones = q('button').map(t);
+        const grupo = document.querySelector('[role=radiogroup]');
+        const pagar = q('button[type=submit]').find(b => t(b).includes('Pagar'));
+        return {
+            // El formulario de tickets (función / sector / tarifa) sin enviar
+            tickets: q('button[aria-haspopup=listbox]')
+                .some(b => /^items\\.\\d+\\.(show|sector)$/.test(b.id)),
+            cargar_asistentes: botones.some(b => b.includes('Cargar asistentes')),
+            asistentes: !!document.querySelector('[name="holders.0.firstName"], [id="holders.0.firstName"]'),
+            no_completar: botones.some(b => b.includes('No completar')),
+            // Pantalla "Forma de pago"
+            pago: !!grupo,
+            formas: grupo ? [...grupo.querySelectorAll('[role=radio]')].map(r => ({
+                texto: t(r), elegida: r.getAttribute('aria-checked') === 'true',
+                deshabilitada: r.getAttribute('aria-disabled') === 'true'})) : [],
+            pagar: pagar ? {deshabilitado: pagar.disabled} : null,
+            // "Resumen de compra": un <p> que es solo "#123"
+            resumen: q('p').map(t).find(s => /^#\\s*\\d+$/.test(s)) || null,
+            // Encabezado "Compra: #123": está desde que se reserva
+            compra: q('header p').map(s => (t(s).match(/#\\s*\\d+/) || [null])[0]).find(Boolean) || null,
+            titulos: q('h2, h3').map(t).filter(Boolean).slice(0, 8),
+            alertas: q('[role=alert]').map(t).filter(Boolean).slice(0, 5),
+        };"""
 
-            # PASO 1: Función (reglas en seleccion.py)
-            if not self._seleccionar_funcion(row_data):
-                self._navigate_to_sale_page()
-                return None
+    def _estado_venta(self):
+        return self.driver.execute_script(self._JS_VENTA)
 
-            # PASO 2 y 3: Sector y tarifa (reglas en seleccion.py)
-            if not self._seleccionar_sector_y_tarifa(row_data):
-                self._navigate_to_sale_page()
-                return None
+    def _esperar_venta(self, listo, timeout):
+        """Mira la página hasta que `listo(estado)` o pase el timeout. Devuelve
+        el último estado: quien llama decide qué faltó."""
+        fin = time.time() + timeout
+        while True:
+            estado = self._estado_venta()
+            if listo(estado) or time.time() >= fin:
+                return estado
+            time.sleep(0.25)
 
-            # PASO 4: Cantidad (DIFERENTE: la de la planilla). Si el POS no queda
-            # con esa cantidad la fila NO se emite: antes seguía "con el valor
-            # por defecto", o sea emitía 1 entrada aunque la planilla pidiera más.
-            if not self._poner_cantidad(row_data.get('Cantidad', '1')):
-                self._navigate_to_sale_page()
-                return None
+    def _venta_a_medias(self):
+        """Qué quedó en la página de una venta anterior, o None si no hay nada.
+        El POS guarda la compra en curso en memoria: al recargar la página la
+        suelta (la reserva queda en el servidor hasta que vence)."""
+        e = self._estado_venta()
+        if e['pago']:
+            return "la pantalla 'Forma de pago'" + (f" de la reserva {e['compra']}" if e['compra'] else "")
+        if e['resumen']:
+            return f"el resumen de la compra {e['resumen']}"
+        if e['compra']:
+            return f"la compra {e['compra']}"
+        if e['asistentes'] or e['cargar_asistentes']:
+            return "los pasos de una venta sin terminar"
+        return None
 
-            # PASO 5: Click en CONTINUAR (IDÉNTICO A NOMINADOS)
-            self.log("5. Haciendo click en Continuar...")
-            continuar_clicked = self.wait_and_click(
-                "//button[@type='submit' and contains(., 'Continuar') and contains(@class, 'self-end')]",
-                timeout=5,
-                description="botón Continuar"
-            )
+    def _empezar_venta_limpia(self):
+        """True si la fila arranca con el formulario de venta vacío. Si la
+        página quedó con una venta a medias la vuelve a cargar; si ni así queda
+        vacía, la fila falla acá en vez de emitir sobre lo de otra fila."""
+        resto = None if self.venta_limpia else "la fila anterior"
+        try:
+            resto = self._venta_a_medias() or resto
+        except Exception:
+            resto = resto or "una página que no se pudo leer"
+        if not resto:
+            return True
+        self.log(f"  ↻ La página quedó con {resto}: se vuelve a cargar para empezar de cero")
+        self.venta_limpia = self._navigate_to_sale_page()
+        if self.venta_limpia and not self._venta_a_medias():
+            return True
+        self.venta_limpia = False
+        return self._fallar_fila("Error - No se pudo volver al formulario de venta vacío del POS",
+                                 pagina_inesperada='Venta-a-medias')
 
-            if not continuar_clicked:
-                # Intentar con otro selector
-                self.wait_and_click(
-                    "//button[contains(@class, 'bg-primary-600') and contains(., 'Continuar')]",
-                    timeout=3,
-                    description="botón Continuar alternativo"
-                )
+    def _continuar(self):
+        """PASO 5: "Continuar" del formulario de tickets. Devuelve el estado de
+        la página ya con los pasos siguientes, o None (fila fallada) si el POS
+        no avanzó: sin esto, un Continuar que no pasaba se descubría recién
+        cuando faltaba el botón de un paso posterior."""
+        self.log("5. Haciendo click en Continuar...")
+        antes = self._estado_venta()
+        clickeado = self.wait_and_click(
+            "//button[@type='submit' and contains(., 'Continuar') and contains(@class, 'self-end')]",
+            timeout=5, description="botón Continuar"
+        ) or self.wait_and_click(
+            "//button[contains(@class, 'bg-primary-600') and contains(., 'Continuar')]",
+            timeout=3, description="botón Continuar alternativo")
+        if not clickeado:
+            self._fallar_fila("Error - No se pudo hacer click en 'Continuar' del formulario de tickets",
+                              pagina_inesperada='Continuar')
+            return None
+        if not antes['tickets']:
+            # POS sin ids con el nombre del campo: no hay cómo saber si avanzó
+            time.sleep(1)
+            return self._estado_venta()
+        estado = self._esperar_venta(lambda e: not e['tickets'], timeout=8)
+        if estado['tickets']:
+            detalle = f": {' | '.join(estado['alertas'])}" if estado['alertas'] else ""
+            self._fallar_fila(f"Error - El POS no avanzó después de 'Continuar'{detalle}",
+                              pagina_inesperada='Continuar')
+            return None
+        return estado
 
-            # PASO 6: OMITIR DIRECTAMENTE (COMPLETAMENTE DIFERENTE)
-            self.log("6. Omitiendo carga de asistentes...")
-            omitir_clicked = self.wait_and_click(
+    def _cargar_asistente(self, row_data, estado):
+        """PASOS 6 y 7 de nominados. True si el asistente quedó guardado.
+
+        Que el POS pida asistentes depende de la TARIFA (Sale-*.js,
+        holderConfiguration): si los pide y son opcionales muestra el botón
+        "Cargar asistentes"; si son obligatorios abre el formulario directo; si
+        no los pide no muestra nada. En ese último caso una fila nominada NO
+        se emite: antes seguía de largo y la entrada salía sin nombre."""
+        self.log("6. Cargando asistentes...")
+        if not estado['asistentes']:
+            if not estado['cargar_asistentes']:
+                tarifa = str(row_data.get('Valor', '')).strip()
+                otra = (" Si la otra tarifa igual sí los pide, terminá el Valor con #2."
+                        if self.aviso_fila else "")
+                return self._fallar_fila(
+                    f"Error - La tarifa '{tarifa}' no pide asistentes en el POS: la entrada saldría "
+                    f"sin nombre. Usá una tarifa que los pida o cargá la fila en Innominadas.{otra}",
+                    diagnostico='Sin-asistentes')
+            self.wait_and_click("//button[contains(., 'Cargar asistentes')]",
+                                description="botón Cargar asistentes")
+            estado = self._esperar_venta(lambda e: e['asistentes'], timeout=5)
+            if not estado['asistentes']:
+                return self._fallar_fila(
+                    "Error - 'Cargar asistentes' no abrió el formulario del asistente",
+                    pagina_inesperada='Asistentes')
+
+        nombre = str(row_data.get('Nombre', ''))
+        apellido = str(row_data.get('Apellido', ''))
+
+        # Limpiar DNI: solo letras y números (soporta pasaportes alfanuméricos)
+        # Convertir a string primero (Google Sheets puede devolver números como int)
+        dni_raw = str(row_data.get('DNI', ''))
+        dni = re.sub(r'[^a-zA-Z0-9]', '', dni_raw)
+        if dni != dni_raw:
+            self.log(f"  DNI limpiado: '{dni_raw}' → '{dni}'")
+
+        # Leer tipo de documento del Sheet (DNI, CI, Pasaporte, Otro)
+        tipo_documento = str(row_data.get('Tipo', 'DNI')).strip()
+
+        # PASO 6b: Seleccionar tipo de documento
+        self.log(f"6b. Seleccionando tipo de documento del Sheet: {tipo_documento}")
+
+        # Sin tipo de documento válido la fila NO se emite (evita emitir
+        # documentación con un tipo que no es el de la persona).
+        elegido = self._seleccionar_en(
+            'tipo de documento', seleccion.CAMPO_TIPO_DOCUMENTO,
+            lambda textos: seleccion.elegir_tipo_documento(tipo_documento, textos))
+        if elegido is None:
+            return False
+        self.log(f"  ✓ Tipo de documento seleccionado: {elegido}")
+
+        self.wait_and_send_keys("holders.0.firstName", nombre, description="nombre")
+        self.wait_and_send_keys("holders.0.lastName", apellido, description="apellido")
+        self.wait_and_send_keys("holders.0.documentNumber", dni, description="DNI")
+
+        # PASO 7: Guardar asistentes (y confirmar que el POS los tomó)
+        self.log("7. Guardando asistentes...")
+        self.wait_and_click(
+            "//button[@type='submit' and contains(., 'Guardar asistentes')]",
+            description="guardar asistentes")
+        estado = self._esperar_venta(lambda e: not e['asistentes'], timeout=5)
+        if estado['asistentes']:
+            if estado['alertas']:
+                return self._fallar_fila(
+                    f"Error - El POS no aceptó los datos del asistente: {' | '.join(estado['alertas'])}")
+            return self._fallar_fila("Error - No se pudieron guardar los asistentes",
+                                     pagina_inesperada='Guardar-asistentes')
+        return True
+
+    def _venta_nominada(self, row_data):
+        # PASO 1: Función (reglas en seleccion.py)
+        if not self._seleccionar_funcion(row_data):
+            return None
+
+        # PASO 2 y 3: Sector y tarifa (reglas en seleccion.py)
+        if not self._seleccionar_sector_y_tarifa(row_data):
+            return None
+
+        # PASO 4: Cantidad (siempre 1, ya viene por defecto)
+        self.log("4. Cantidad: 1 (default)")
+
+        # PASO 5: Continuar
+        estado = self._continuar()
+        if estado is None:
+            return None
+
+        # PASOS 6 y 7: el asistente de la fila
+        if not self._cargar_asistente(row_data, estado):
+            return None
+
+        return self._entrega_reserva_y_pago(row_data, 8)
+
+    def _venta_innominada(self, row_data):
+        # PASO 1: Función (reglas en seleccion.py)
+        if not self._seleccionar_funcion(row_data):
+            return None
+
+        # PASO 2 y 3: Sector y tarifa (reglas en seleccion.py)
+        if not self._seleccionar_sector_y_tarifa(row_data):
+            return None
+
+        # PASO 4: Cantidad (la de la planilla). Si el POS no queda con esa
+        # cantidad la fila NO se emite: antes seguía "con el valor por
+        # defecto", o sea emitía 1 entrada aunque la planilla pidiera más.
+        if not self._poner_cantidad(row_data.get('Cantidad', '1')):
+            return None
+
+        # PASO 5: Continuar
+        estado = self._continuar()
+        if estado is None:
+            return None
+        if estado['asistentes'] and not estado['no_completar']:
+            tarifa = str(row_data.get('Valor', '')).strip()
+            self._fallar_fila(
+                f"Error - La tarifa '{tarifa}' exige cargar asistentes en el POS: no se puede "
+                f"emitir como innominada. Cargá la fila en Nominadas")
+            return None
+
+        # PASO 6: el "Omitir" del paso Solicitante
+        self.log("6. Omitiendo solicitante...")
+        if not self.wait_and_click(
                 "//button[@type='submit' and contains(., 'Omitir')]",
-                timeout=5,
-                description="botón Omitir"
-            )
-
-            if not omitir_clicked:
-                # Intentar selector alternativo
-                self.wait_and_click(
-                    "//button[contains(@class, 'bg-primary-600') and contains(., 'Omitir')]",
-                    timeout=3,
-                    description="botón Omitir alternativo"
-                )
-
-            # PASO 7-16: IDÉNTICO A NOMINADOS (empezando desde paso 8 de nominados)
-
-            # PASO 7: Omitir (si aparece)
-            self.log("7. Buscando botón Omitir...")
+                timeout=5, description="botón Omitir"):
             self.wait_and_click(
-                "//button[contains(., 'Omitir')]",
-                timeout=3,
-                description="omitir"
-            )
+                "//button[contains(@class, 'bg-primary-600') and contains(., 'Omitir')]",
+                timeout=3, description="botón Omitir alternativo")
 
-            # PASO 8: Seleccionar Quentro
-            self.log("8. Seleccionando Quentro...")
-            self.wait_and_click(
-                "//button[contains(@class, 'group') and contains(., 'Quentro')]",
-                description="Quentro"
-            )
+        return self._entrega_reserva_y_pago(row_data, 7)
 
-            # PASO 9: Seleccionar enviar por email
-            self.log("9. Seleccionando enviar por email...")
-            self.wait_and_click(
-                "//button[contains(@class, 'group') and contains(., 'Enviar por email')]",
-                description="enviar por email"
-            )
+    def _entrega_reserva_y_pago(self, row_data, n):
+        """Del paso Solicitante al resumen de compra: igual para nominados e
+        innominados. `n` es el número que lleva el primer paso en el log."""
+        # Omitir (si aparece)
+        self.log(f"{n}. Buscando botón Omitir...")
+        self.wait_and_click("//button[contains(., 'Omitir')]", timeout=3, description="omitir")
 
-            # PASO 10: Ingresar email y continuar
-            email = str(row_data.get('Mail', ''))
-            if email:
-                self.log(f"10. Ingresando email: {email}")
-                self.wait_and_send_keys("email", email, description="email")
+        # Seleccionar Quentro
+        self.log(f"{n + 1}. Seleccionando Quentro...")
+        self.wait_and_click(
+            "//button[contains(@class, 'group') and contains(., 'Quentro')]",
+            description="Quentro")
 
-                # Click en Continuar después del email
-                self.log("10b. Haciendo click en Continuar después del email...")
-                continuar_email = self.wait_and_click(
+        # Seleccionar enviar por email
+        self.log(f"{n + 2}. Seleccionando enviar por email...")
+        self.wait_and_click(
+            "//button[contains(@class, 'group') and contains(., 'Enviar por email')]",
+            description="enviar por email")
+
+        # Ingresar email y continuar
+        email = str(row_data.get('Mail', ''))
+        if email:
+            self.log(f"{n + 3}. Ingresando email: {email}")
+            self.wait_and_send_keys("email", email, description="email")
+
+            self.log(f"{n + 3}b. Haciendo click en Continuar después del email...")
+            if not self.wait_and_click(
                     "//button[@type='submit' and contains(., 'Continuar') and contains(@class, 'self-end')]",
-                    timeout=5,
-                    description="botón Continuar después de email"
-                )
-
-                if not continuar_email:
-                    # Intentar selector alternativo
-                    self.wait_and_click(
-                        "//button[@type='submit' and contains(@class, 'bg-primary-600') and contains(., 'Continuar')]",
-                        timeout=3,
-                        description="botón Continuar alternativo"
-                    )
-
-                # Esperar a que cargue la siguiente sección
-                time.sleep(1)
-
-                # PASO 11: Omitir (si aparece nuevamente)
-                self.log("11. Buscando segundo botón Omitir...")
+                    timeout=5, description="botón Continuar después de email"):
                 self.wait_and_click(
-                    "//div[contains(@class, 'border-t')]//button[@type='button' and contains(., 'Omitir')]",
-                    timeout=5,
-                    description="omitir pequeño"
-                )
+                    "//button[@type='submit' and contains(@class, 'bg-primary-600') and contains(., 'Continuar')]",
+                    timeout=3, description="botón Continuar alternativo")
 
-            # PASO 12: Reservar entradas
-            self.log("12. Reservando entradas...")
-            reservar = self.wait_and_click(
-                "//button[contains(., 'Reservar entradas')]",
-                description="reservar entradas"
-            )
+            # Esperar a que cargue la siguiente sección
+            time.sleep(1)
 
-            if not reservar:
-                self.wait_and_click(
-                    "//button[contains(@class, 'bg-primary-600') and contains(@class, 'text-base')]",
-                    description="botón principal"
-                )
+            # Omitir del paso Cliente (si aparece)
+            self.log(f"{n + 4}. Buscando segundo botón Omitir...")
+            self.wait_and_click(
+                "//div[contains(@class, 'border-t')]//button[@type='button' and contains(., 'Omitir')]",
+                timeout=5, description="omitir pequeño")
 
-            # VERIFICAR ERROR DNI DUPLICADO INMEDIATAMENTE (antes de esperar carga)
-            if self.check_duplicate_dni_error_fast():
+        return self._reservar_y_pagar(n + 5)
+
+    def _reservar_y_pagar(self, n):
+        """"Reservar entradas" → forma de pago Cortesía → "Pagar" → resumen de
+        compra. Devuelve el número de compra ('#123'), "ERROR_DNI_DUPLICADO" o
+        None con la fila ya fallada.
+
+        Cada paso se confirma mirando la página. Si uno no está, la fila falla
+        AHÍ, con el diagnóstico de esa pantalla, y se corta el lote: desde
+        "Reservar entradas" el POS tiene una reserva tomada, y seguir "con lo
+        que haya" dejaba una reserva sin pagar por fila (v1.1.8 buscaba las
+        formas de pago como <div role="radio"> y el POS las pasó a <span>)."""
+        self.log(f"{n}. Reservando entradas...")
+        # Solo cuentan los errores que aparezcan DESPUÉS de cada click
+        viejas = self._estado_venta()['alertas']
+
+        def alertas_de(estado):
+            return ' | '.join(a for a in estado['alertas'] if a not in viejas)
+
+        if not self.wait_and_click("//button[contains(., 'Reservar entradas')]",
+                                   timeout=5, description="'Reservar entradas'"):
+            estado = self._estado_venta()
+            detalle = ' | '.join(estado['alertas']) or f"la página muestra: {', '.join(estado['titulos'])}"
+            self._fallar_fila(f"Error - No apareció el botón 'Reservar entradas' ({detalle})",
+                              pagina_inesperada='Reservar-entradas')
+            return None
+
+        estado = self._esperar_venta(
+            lambda e: (e['pago'] and e['formas']) or e['resumen'] or alertas_de(e), timeout=20)
+        if not estado['pago']:
+            if estado['resumen']:
+                self.log("  El POS no pidió forma de pago: mostró directamente el resumen")
+                return self._venta_terminada(estado, n + 3)
+            alertas = alertas_de(estado)
+            if 'duplicatedDocuments' in alertas:
                 self.log("⚠️ DNI DUPLICADO detectado - marcando error y continuando con siguiente ticket")
                 return "ERROR_DNI_DUPLICADO"
-
-            # Solo si no hay error, esperar que aparezcan las opciones de pago
-            try:
-                WebDriverWait(self.driver, 10).until(
-                    EC.presence_of_element_located((By.XPATH,
-                        "//div[@role='radiogroup'] | //button[@type='submit' and contains(., 'Pagar')]"))
-                )
-                self.log("✓ Opciones de pago cargadas correctamente")
-                time.sleep(0.5)  # Micro-delay para estabilización
-            except TimeoutException:
-                self.log("⚠ Opciones de pago tardaron en cargar")
-
-            # PASO 13: Seleccionar Cortesía como forma de pago si está disponible
-            # (aplica para cualquier tarifa de $0, no solo las que se llaman "Cortesía")
-            try:
-                cortesia_radio = self.driver.find_elements(By.XPATH,
-                    "//div[@role='radiogroup']//p[text()='Cortesía']/ancestor::div[@role='radio']")
-                if cortesia_radio:
-                    self.log("13. Seleccionando Cortesía como forma de pago...")
-                    cortesia_seleccionada = self.wait_and_click(
-                        "//div[@role='radiogroup']//p[text()='Cortesía']/ancestor::div[@role='radio']",
-                        timeout=5,
-                        description="botón radio Cortesía"
-                    )
-                    if cortesia_seleccionada:
-                        self.log("  ✓ Cortesía seleccionada exitosamente")
-                    else:
-                        self.log("  ⚠ No se pudo seleccionar Cortesía, continuando...")
-                else:
-                    self.log("13. No se encontró opción Cortesía (pago normal)")
-            except Exception:
-                self.log("13. No se encontró opción Cortesía (pago normal)")
-
-            # PASO 14: Pagar
-            self.log("14. Confirmando pago...")
-            pagar = self.wait_and_click(
-                "//button[@type='submit' and contains(., 'Pagar')]",
-                description="pagar"
-            )
-
-            if not pagar:
-                self.wait_and_click(
-                    "//button[contains(@class, 'bg-primary-600') and (contains(., 'Confirmar') or contains(., 'Finalizar'))]",
-                    description="confirmar/finalizar"
-                )
-
-            # PASO 15: Esperar confirmación y capturar número de ticket
-            try:
-                WebDriverWait(self.driver, 10).until(
-                    EC.presence_of_element_located((By.XPATH,
-                        "//p[contains(@class, 'text-gray-500') and contains(text(), '#')] | "
-                        "//span[contains(text(), '#')] | "
-                        "//div[contains(text(), '#')] | "
-                        "//*[contains(@class, 'text-sm') and contains(text(), '#')]"))
-                )
-            except TimeoutException:
-                self.log("  ⚠ No se detectó número de ticket rápidamente")
-
-            # PASO 16: Capturar número de ticket
-            self.log("15. Capturando número de ticket...")
-            ticket_number = self.capture_ticket_number()
-
-            if ticket_number:
-                duration = time.time() - start_time
-                self.log(f"✓ Ticket innominado generado: {ticket_number}")
-                self.log(f"⏱️ TICKET INNOMINADO {ticket_number} EMITIDO EN {duration:.1f} SEGUNDOS")
-
-                # PASO 17: Realizar otra venta
-                self.log("16. Preparando siguiente venta...")
-                self.wait_and_click(
-                    "//button[contains(., 'Realizar otra venta')]",
-                    timeout=5,
-                    description="realizar otra venta"
-                )
-
-                return ticket_number
-            else:
-                self.log("✗ No se pudo capturar el número de ticket innominado")
+            if alertas:
+                self._fallar_fila(f"Error - El POS no reservó las entradas: {alertas}",
+                                  diagnostico='Reserva-rechazada')
                 return None
+            return self._fallar_pago(
+                "No apareció la pantalla 'Forma de pago' después de 'Reservar entradas'",
+                'Forma-de-pago', estado)
 
-        except Exception as e:
-            self.log(f"✗ Error en emisión innominada: {str(e)}")
-            self._navigate_to_sale_page()
-            return None
-
-    def capture_ticket_number(self):
-        """Captura el número de ticket de la confirmación"""
+        # Forma de pago
+        textos = [f['texto'] for f in estado['formas']]
+        self.log(f"  ✓ Reserva {estado['compra'] or ''} tomada. Formas de pago del POS: {textos}")
+        self.log(f"{n + 1}. Eligiendo forma de pago: {seleccion.FORMA_DE_PAGO}")
         try:
-            patterns = [
-                "//p[contains(@class, 'text-gray-500') and contains(text(), '#')]",
-                "//span[contains(text(), '#')]",
-                "//div[contains(text(), '#')]",
-                "//*[contains(@class, 'text-sm') and contains(text(), '#')]"
-            ]
-            
-            for pattern in patterns:
-                try:
-                    elements = self.driver.find_elements(By.XPATH, pattern)
-                    for elem in elements:
-                        text = elem.text.strip()
-                        if '#' in text and any(c.isdigit() for c in text):
-                            match = re.search(r'#\d+', text)
-                            if match:
-                                return match.group()
-                except:
-                    continue
-            
-            return None
-            
+            idx = seleccion.elegir_forma_de_pago(seleccion.FORMA_DE_PAGO, textos)
+        except seleccion.SeleccionError as e:
+            return self._fallar_pago(str(e), 'Forma-de-pago', estado)
+        forma = textos[idx]
+        if estado['formas'][idx]['deshabilitada']:
+            return self._fallar_pago(f"La forma de pago '{forma}' está deshabilitada en el POS",
+                                     'Forma-de-pago', estado)
+        try:
+            formas = self.driver.find_elements(By.XPATH, seleccion.XPATH_FORMAS_DE_PAGO)
+            self._click_completo(formas[idx])
+        except (IndexError, StaleElementReferenceException):
+            pass  # se volvió a dibujar: lo dice la confirmación de abajo
+
+        def elegida(e):
+            return len(e['formas']) > idx and e['formas'][idx]['elegida']
+
+        estado = self._esperar_venta(
+            lambda e: elegida(e) and e['pagar'] and not e['pagar']['deshabilitado'], timeout=5)
+        if not elegida(estado):
+            return self._fallar_pago(f"Se eligió la forma de pago '{forma}' y el POS no la dejó marcada",
+                                     'Forma-de-pago', estado)
+        if not estado['pagar']:
+            return self._fallar_pago("No está el botón 'Pagar'", 'Pagar', estado)
+        if estado['pagar']['deshabilitado']:
+            return self._fallar_pago(f"El botón 'Pagar' quedó deshabilitado con '{forma}' elegida",
+                                     'Pagar', estado)
+        self.log(f"  ✓ {forma} elegida")
+
+        # Pagar
+        self.log(f"{n + 2}. Pagando...")
+        viejas = estado['alertas']
+        try:
+            boton = self.driver.find_element(By.XPATH, seleccion.XPATH_BOTON_PAGAR)
+            self.driver.execute_script("arguments[0].click();", boton)
         except Exception as e:
-            self.log(f"Error capturando ticket: {str(e)}")
-            return None
-    
+            return self._fallar_pago(f"No se pudo hacer click en 'Pagar' ({str(e)[:60]})", 'Pagar', estado)
+
+        # Desde acá la compra puede estar emitida: lo único que lo confirma es
+        # el resumen de compra. El "Compra: #123" del encabezado ya estaba.
+        try:
+            estado = self._esperar_venta(
+                lambda e: (e['resumen'] and not e['pago']) or alertas_de(e), timeout=30)
+        except Exception as e:
+            self.log(f"  ⚠ No se pudo leer la página después de Pagar: {str(e)[:80]}")
+        if estado['resumen'] and not estado['pago']:
+            return self._venta_terminada(estado, n + 3)
+        if alertas_de(estado):
+            return self._fallar_pago(f"El POS no aceptó el pago: {alertas_de(estado)}",
+                                     'Pago-rechazado', estado, cortar=False)
+        return self._fallar_pago(
+            "Se hizo click en 'Pagar' y el POS no mostró el resumen de compra. Revisá en el POS "
+            "si la compra quedó emitida ANTES de reintentar esta fila",
+            'Pagar-sin-resumen', estado, sin_pagar=False)
+
+    def _fallar_pago(self, motivo, etiqueta, estado, cortar=True, sin_pagar=True):
+        """Falla la fila en el paso de pago, con el diagnóstico de ESA pantalla
+        y el número de la reserva que quedó tomada. Con `cortar`, además corta
+        el lote: lo que falta es del evento o del POS, no de la fila."""
+        compra = estado.get('compra')
+        if compra:
+            motivo += (f". La reserva {compra} quedó sin pagar en el POS" if sin_pagar
+                       else f" (compra {compra})")
+        self.cortar_lote = cortar
+        if cortar:
+            self._fallar_fila(f"Error - {motivo}", pagina_inesperada=etiqueta)
+        else:
+            self._fallar_fila(f"Error - {motivo}", diagnostico=etiqueta)
+        return None
+
+    def _venta_terminada(self, estado, n):
+        """El POS muestra el resumen de compra: la fila quedó emitida."""
+        ticket = seleccion.numero_de_compra(estado['resumen'])
+        self.log(f"{n}. Resumen de compra: {ticket}")
+        self.log(f"✓ Ticket generado: {ticket}")
+        self.log(f"{n + 1}. Preparando siguiente venta...")
+        self.wait_and_click("//button[contains(., 'Realizar otra venta')]",
+                            timeout=5, description="'Realizar otra venta'")
+        return ticket
+
     def _resultado_ok(self):
         """Lo que va a 'Resultado' en una fila emitida: 'Procesado', más el
         aviso si para emitirla hubo que elegir entre tarifas idénticas."""
@@ -1782,6 +1765,7 @@ class TicketAutomation:
                     # Emitir ticket
                     self.ultimo_error = None
                     self.fallo_de_pagina = False
+                    self.cortar_lote = False
                     self.aviso_fila = None
                     ticket_number = self.emitir_ticket_completo(row, idx)
 
@@ -1803,6 +1787,15 @@ class TicketAutomation:
                         errors += 1
                         self.log(f"⚠️ Error genérico: ticket_number = {ticket_number}")
                     
+                    # El paso de pago falló por algo del evento o del POS: cada
+                    # fila que lo intente deja una reserva tomada. Cortar ya.
+                    if self.cortar_lote:
+                        self.log(f"\n⛔ Se corta el lote en la fila {idx}: falló el paso de pago "
+                                 f"({self.ultimo_error}).")
+                        self.log("   No es un problema de la planilla. Revisá el diagnóstico de arriba "
+                                 "antes de volver a iniciar el proceso.")
+                        break
+
                     # Si la página no es la esperada, a todas las filas les va a
                     # pasar lo mismo: cortar en vez de marcar error en toda la planilla.
                     fallos_de_pagina = fallos_de_pagina + 1 if self.fallo_de_pagina else 0
@@ -1886,6 +1879,7 @@ class TicketAutomation:
                     # LLAMAR FUNCIÓN INNOMINADA
                     self.ultimo_error = None
                     self.fallo_de_pagina = False
+                    self.cortar_lote = False
                     self.aviso_fila = None
                     ticket_number = self.emitir_ticket_innominado(row, idx)
 
@@ -1906,6 +1900,15 @@ class TicketAutomation:
                         worksheet.update_cell(idx, resultado_col, self.ultimo_error or 'Error - No se procesó')
                         errors += 1
                         self.log(f"⚠️ Error genérico: ticket_number = {ticket_number}")
+
+                    # El paso de pago falló por algo del evento o del POS: cada
+                    # fila que lo intente deja una reserva tomada. Cortar ya.
+                    if self.cortar_lote:
+                        self.log(f"\n⛔ Se corta el lote en la fila {idx}: falló el paso de pago "
+                                 f"({self.ultimo_error}).")
+                        self.log("   No es un problema de la planilla. Revisá el diagnóstico de arriba "
+                                 "antes de volver a iniciar el proceso.")
+                        break
 
                     # Si la página no es la esperada, a todas las filas les va a
                     # pasar lo mismo: cortar en vez de marcar error en toda la planilla.

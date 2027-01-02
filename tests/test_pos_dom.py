@@ -190,14 +190,26 @@ class TestFlujoConPosNuevo(ConChrome):
 
     def test_tipo_de_documento(self):
         self.abrir()
+        self.assertTrue(self.auto._seleccionar_funcion(FILA))
+        self.assertTrue(self.auto._seleccionar_sector_y_tarifa(FILA))
+        self.assertIsNotNone(self.auto._continuar())
         self.driver.find_element(By.XPATH, "//button[contains(., 'Cargar asistentes')]").click()
         elegido = self.auto._seleccionar_en(
             'tipo de documento', seleccion.CAMPO_TIPO_DOCUMENTO,
-            lambda t: seleccion.elegir_exacta('pasaporte', t, 'Tipo de documento'))
+            lambda t: seleccion.elegir_tipo_documento('pasaporte', t))
         self.assertEqual(elegido, 'Pasaporte')
         self.assertEqual(self.estado()['documentType'], 'Pasaporte')
-        # No tocó función ni sector
-        self.assertIsNone(self.estado()['show'])
+
+    def test_las_opciones_de_un_desplegable_no_traen_las_de_otro_abierto(self):
+        # 1/1/2027: "Opciones de Sector" salió con la función adentro, porque
+        # la lista de Función seguía abierta y se leían todas las de la página.
+        self.abrir()
+        self.assertTrue(self.auto._seleccionar_funcion(FILA))
+        funcion = self.auto._boton_desplegable(seleccion.CAMPO_FUNCION)
+        self.driver.execute_script("arguments[0].click();", funcion)  # queda abierta
+        self.auto._leer_opciones(seleccion.XPATH_OPCION_DESPLEGABLE, timeout=3)
+        _, textos = self.auto._abrir_desplegable('Sector', seleccion.CAMPO_SECTOR)
+        self.assertEqual(textos, ['General', 'Mesas Vip Buena', 'Vip Buena'])
 
     def test_template_lee_funciones_sectores_y_tarifas(self):
         self.abrir()
@@ -521,6 +533,301 @@ class TestPaginaInesperada(ConChrome):
         carpeta = os.path.join(os.environ['HOME'], 'TicketeraBuena-diagnostico')
         self.assertLessEqual(len(glob.glob(os.path.join(carpeta, '*.png'))),
                              main.TicketAutomation.MAX_DIAGNOSTICOS)
+
+
+NOMINADA = dict(FILA, Nombre='Ana', Apellido='Pérez', DNI='30.111.222', Tipo='DNI',
+                Mail='ana@example.com')
+INNOMINADA = dict(FILA, Cantidad=3, Mail='puerta@example.com')
+
+
+class ConVenta(ConChrome):
+    """La fila entera (emitir_ticket_*) contra la maqueta: tickets, asistentes,
+    solicitante, entrega, reserva, forma de pago y resumen de compra."""
+
+    def abrir(self, **params):
+        super().abrir(**params)
+        # Las compras de la maqueta sobreviven a una recarga: empezar sin ninguna
+        self.driver.execute_script("sessionStorage.clear(); window.compras.length = 0;")
+        # Recargar la página de venta = volver a abrir la misma maqueta
+        url = self.driver.current_url
+        self.auto._url_venta = lambda: url
+
+    def compras(self):
+        """Lo que quedó "en el servidor": cada reserva y si se pagó."""
+        return self.driver.execute_script('return window.compras')
+
+    def llegar_al_pago(self):
+        """Lleva la maqueta a mano hasta la pantalla "Forma de pago"."""
+        self.assertTrue(self.auto._seleccionar_funcion(FILA))
+        self.assertTrue(self.auto._seleccionar_sector_y_tarifa(FILA))
+        self.assertIsNotNone(self.auto._continuar())
+        for por, que in (
+                (By.XPATH, "//button[@type='submit' and contains(., 'Omitir')]"),
+                (By.XPATH, "//button[contains(., 'Quentro')]"),
+                (By.XPATH, "//button[contains(., 'Enviar por email')]"),
+                (By.ID, 'email'),
+                (By.XPATH, "//button[@type='submit' and contains(., 'Continuar')]"),
+                (By.XPATH, "//div[contains(@class, 'border-t')]//button[contains(., 'Omitir')]"),
+                (By.XPATH, "//button[contains(., 'Reservar entradas')]")):
+            elemento = self.driver.find_element(por, que)
+            if que == 'email':
+                elemento.send_keys('a@example.com')
+            else:
+                elemento.click()
+        self.assertTrue(self.auto._esperar_venta(lambda e: e['pago'], timeout=5)['pago'])
+
+    def diagnosticos(self, etiqueta):
+        carpeta = os.path.join(os.environ['HOME'], 'TicketeraBuena-diagnostico')
+        return sorted(glob.glob(os.path.join(carpeta, f'*-{etiqueta}.*')))
+
+
+class TestPagoConCortesia(ConVenta):
+    """El paso que falló el 1/1/2027 con la v1.1.8."""
+
+    def test_v118_buscaba_las_formas_de_pago_como_div(self):
+        self.abrir()
+        self.llegar_al_pago()
+        self.driver.implicitly_wait(0)
+        try:
+            # Lo que buscaba la v1.1.8: no está, y "Pagar" no se puede clickear
+            self.assertEqual(self.driver.find_elements(
+                By.XPATH, "//div[@role='radiogroup']//p[text()='Cortesía']/ancestor::div[@role='radio']"), [])
+            self.assertFalse(self.driver.find_element(
+                By.XPATH, "//button[@type='submit' and contains(., 'Pagar')]").is_enabled())
+            # Lo que hay: un <span role="radio"> por forma de pago
+            formas = self.driver.find_elements(By.XPATH, seleccion.XPATH_FORMAS_DE_PAGO)
+        finally:
+            self.driver.implicitly_wait(5)
+        self.assertEqual({f.tag_name for f in formas}, {'span'})
+        self.assertIn('Cortesía', [f.text for f in formas])
+
+    def test_nominada_emite_y_devuelve_el_numero_del_resumen(self):
+        self.abrir()
+        self.assertEqual(self.auto.emitir_ticket_completo(NOMINADA, 2), '#5001', self.log())
+        compra = self.compras()[0]
+        self.assertEqual(compra['estado'], 'APPROVED')
+        self.assertEqual(compra['formaDePago'], 'Cortesía')
+        self.assertEqual(compra['sector'], 'General')
+        self.assertEqual(compra['rate'], CORTESIA_POS)
+        self.assertEqual(compra['email'], 'ana@example.com')
+        self.assertEqual(compra['holders'], [{
+            'firstName': 'Ana', 'lastName': 'Pérez', 'documentType': 'DNI', 'documentNumber': '30111222'}])
+        self.assertIsNone(self.auto.ultimo_error)
+        self.assertNotIn('intentando continuar', self.log())
+        # "Realizar otra venta": la página queda con el formulario vacío
+        self.assertIsNone(self.auto._venta_a_medias())
+        self.assertTrue(self.auto._estado_venta()['tickets'])
+
+    def test_innominada_emite_con_la_cantidad_de_la_planilla(self):
+        self.abrir()
+        self.assertEqual(self.auto.emitir_ticket_innominado(INNOMINADA, 2), '#5001', self.log())
+        compra = self.compras()[0]
+        self.assertEqual((compra['estado'], compra['formaDePago'], compra['quantity']),
+                         ('APPROVED', 'Cortesía', 3))
+        self.assertIsNone(compra['holders'])
+
+    def test_dos_filas_seguidas(self):
+        self.abrir()
+        self.assertEqual(self.auto.emitir_ticket_completo(NOMINADA, 2), '#5001', self.log())
+        self.assertEqual(self.auto.emitir_ticket_completo(
+            dict(NOMINADA, Sector='Vip Buena', Nombre='Luz'), 3), '#5002', self.log())
+        self.assertEqual([(c['sector'], c['estado']) for c in self.compras()],
+                         [('General', 'APPROVED'), ('Vip Buena', 'APPROVED')])
+
+    def test_resumen_que_tarda(self):
+        self.abrir(pago='lento')
+        self.assertEqual(self.auto.emitir_ticket_innominado(INNOMINADA, 2), '#5001', self.log())
+
+    def test_forma_de_pago_con_el_marcado_anterior(self):
+        self.abrir(pago='div')
+        self.assertEqual(self.auto.emitir_ticket_innominado(INNOMINADA, 2), '#5001', self.log())
+
+    def test_gateway_con_otro_nombre_que_contiene_cortesia(self):
+        self.abrir(pago='otro_nombre')
+        self.assertEqual(self.auto.emitir_ticket_innominado(INNOMINADA, 2), '#5001', self.log())
+        self.assertEqual(self.compras()[0]['formaDePago'], 'Cortesía Buena')
+
+    def test_el_numero_del_encabezado_no_es_un_ticket(self):
+        # Durante el pago el encabezado ya dice "Compra: #5001"
+        self.abrir(pago='colgado')
+        esperar = self.auto._esperar_venta
+        self.auto._esperar_venta = lambda listo, timeout: esperar(listo, min(timeout, 2))
+        self.assertIsNone(self.auto.emitir_ticket_innominado(INNOMINADA, 2))
+        self.assertIn("no mostró el resumen de compra", self.auto.ultimo_error)
+        self.assertIn("(compra #5001)", self.auto.ultimo_error)
+        self.assertIn("ANTES de reintentar", self.auto.ultimo_error)
+        self.assertTrue(self.auto.cortar_lote)
+        self.assertEqual(self.estado().get('clicksPagar'), None)  # la página ya se recargó
+        self.assertEqual([c['estado'] for c in self.compras()], ['RESERVED'])
+        self.assertEqual(len(self.diagnosticos('Pagar-sin-resumen')), 3)
+
+
+class TestPagoQueFalla(ConVenta):
+    """Si un paso del pago no está, la fila falla AHÍ, con el diagnóstico de
+    esa pantalla, y no sigue "intentando continuar"."""
+
+    def test_sin_cortesia_no_paga_con_otra_forma(self):
+        self.abrir(pago='sin_cortesia')
+        self.assertIsNone(self.auto.emitir_ticket_innominado(INNOMINADA, 2))
+        self.assertIn("no ofrece la forma de pago 'Cortesía'", self.auto.ultimo_error)
+        self.assertIn("Ofrece: Débito, Crédito, Efectivo, Transferencia bancaria", self.auto.ultimo_error)
+        self.assertIn("La reserva #5001 quedó sin pagar", self.auto.ultimo_error)
+        self.assertTrue(self.auto.cortar_lote)
+        self.assertTrue(self.auto.fallo_de_pagina)
+        # Quedó reservada y sin pagar: no se eligió ninguna otra forma
+        self.assertEqual([(c['estado'], c['formaDePago']) for c in self.compras()], [('RESERVED', None)])
+        # La página ya se recargó para la fila siguiente: no quedó la de pago
+        self.assertIsNone(self.auto._venta_a_medias())
+
+    def test_el_diagnostico_es_de_la_pantalla_de_pago(self):
+        self.abrir(pago='sin_cortesia')
+        self.auto.emitir_ticket_innominado(INNOMINADA, 2)
+        archivos = self.diagnosticos('Forma-de-pago')
+        self.assertEqual([os.path.splitext(a)[1] for a in archivos], ['.html', '.json', '.png'])
+        with open(archivos[1], encoding='utf-8') as f:
+            resumen = json.load(f)
+        self.assertEqual(resumen['formas_de_pago'],
+                         ['Débito <span>', 'Crédito <span>', 'Efectivo <span>', 'Transferencia bancaria <span>'])
+        self.assertIn('Pagar [deshabilitado]', resumen['botones'])
+        self.assertIn('Forma de pago', resumen['titulos'])
+        self.assertIn('Compra: #5001', resumen['titulos'])
+        with open(archivos[0], encoding='utf-8') as f:
+            self.assertIn('role="radiogroup"', f.read())
+
+    def test_cortesia_deshabilitada(self):
+        self.abrir(pago='deshabilitada')
+        self.assertIsNone(self.auto.emitir_ticket_innominado(INNOMINADA, 2))
+        self.assertIn("'Cortesía' está deshabilitada", self.auto.ultimo_error)
+        self.assertTrue(self.auto.cortar_lote)
+
+    def test_pago_rechazado_dice_lo_que_contesto_el_pos(self):
+        self.abrir(pago='rechazado')
+        self.assertIsNone(self.auto.emitir_ticket_innominado(INNOMINADA, 2))
+        self.assertIn("El POS no aceptó el pago: El pago fue rechazado", self.auto.ultimo_error)
+        self.assertIn("La reserva #5001 quedó sin pagar", self.auto.ultimo_error)
+        # Es de esta compra: no corta el lote
+        self.assertFalse(self.auto.cortar_lote)
+        self.assertFalse(self.auto.fallo_de_pagina)
+        self.assertEqual(len(self.diagnosticos('Pago-rechazado')), 3)
+
+    def test_sin_cupo_al_reservar(self):
+        self.abrir(reserva='sin_cupo')
+        self.assertIsNone(self.auto.emitir_ticket_innominado(INNOMINADA, 2))
+        self.assertEqual(self.auto.ultimo_error,
+                         "Error - El POS no reservó las entradas: No hay asientos disponibles")
+        self.assertFalse(self.auto.cortar_lote)
+        self.assertEqual(self.compras(), [])
+
+    def test_dni_duplicado_al_reservar(self):
+        self.abrir(reserva='dni_duplicado')
+        self.assertEqual(self.auto.emitir_ticket_completo(NOMINADA, 2), 'ERROR_DNI_DUPLICADO')
+        self.assertIsNone(self.auto._venta_a_medias())
+
+    def test_continuar_que_no_avanza(self):
+        self.abrir(continuar='no_avanza')
+        self.assertIsNone(self.auto.emitir_ticket_innominado(INNOMINADA, 2))
+        self.assertEqual(self.auto.ultimo_error,
+                         "Error - El POS no avanzó después de 'Continuar': Supera el límite máximo")
+
+    def test_sin_mail_falla_en_reservar_y_dice_donde_quedo(self):
+        self.abrir()
+        self.assertIsNone(self.auto.emitir_ticket_innominado(dict(INNOMINADA, Mail=''), 2))
+        self.assertIn("No apareció el botón 'Reservar entradas'", self.auto.ultimo_error)
+        self.assertIn("Distribución", self.auto.ultimo_error)
+        self.assertEqual(self.compras(), [])
+
+
+class TestLaFilaSiguienteArrancaLimpia(ConVenta):
+    """1/1/2027: la fila 3 encontró la pantalla "Forma de pago" de la fila 2 y
+    falló con "No se encontró el selector de Función"."""
+
+    def test_despues_de_un_pago_fallido_se_recarga_la_venta(self):
+        self.abrir(pago='sin_cortesia')
+        self.assertIsNone(self.auto.emitir_ticket_innominado(INNOMINADA, 2))
+        estado = self.auto._estado_venta()
+        self.assertFalse(estado['pago'])
+        self.assertTrue(estado['tickets'])
+
+    def test_si_la_pagina_quedo_en_el_pago_la_fila_siguiente_la_recarga(self):
+        # Como si la recarga de la fila anterior no hubiera ocurrido
+        self.abrir()
+        self.llegar_al_pago()
+        self.assertEqual(self.auto._venta_a_medias(), "la pantalla 'Forma de pago' de la reserva #5001")
+
+        self.registro.clear()
+        self.assertEqual(self.auto.emitir_ticket_innominado(INNOMINADA, 3), '#5002', self.log())
+        self.assertIn("se vuelve a cargar para empezar de cero", self.log())
+        # La reserva de antes sigue tomada y sin pagar; la fila emitió la suya
+        self.assertEqual([(c['id'], c['estado']) for c in self.compras()],
+                         [(5001, 'RESERVED'), (5002, 'APPROVED')])
+
+    def test_si_no_se_puede_volver_al_formulario_la_fila_falla_sin_tocar_nada(self):
+        self.abrir()
+        self.auto.venta_limpia = False
+        self.auto._url_venta = lambda: None  # no hay cómo recargar
+        self.assertIsNone(self.auto.emitir_ticket_innominado(INNOMINADA, 2))
+        self.assertIn("No se pudo volver al formulario de venta vacío", self.auto.ultimo_error)
+        self.assertEqual(self.estado()['clicksContinuar'], 0)
+
+
+class TestAsistentes(ConVenta):
+    """Que el POS pida asistentes depende de la tarifa."""
+
+    def test_nominada_con_tarifa_que_no_pide_asistentes_no_se_emite_sin_nombre(self):
+        # PDE, 1/1/2027: la primera "Cortesía" de General no pidió asistentes
+        # y la v1.1.8 siguió de largo.
+        self.abrir(evento='pde', sin_asistentes='General:2')
+        self.assertIsNone(self.auto.emitir_ticket_completo(NOMINADA, 2))
+        self.assertIn("no pide asistentes en el POS", self.auto.ultimo_error)
+        self.assertIn("terminá el Valor con #2", self.auto.ultimo_error)
+        self.assertFalse(self.auto.cortar_lote)
+        self.assertFalse(self.auto.fallo_de_pagina)
+        self.assertEqual(len(self.diagnosticos('Sin-asistentes')), 3)
+        self.assertIsNone(self.auto._venta_a_medias())
+
+    def test_la_otra_cortesia_identica_si_los_pide(self):
+        self.abrir(evento='pde', sin_asistentes='General:2')
+        fila = dict(NOMINADA, Valor='Cortesía - $ 0,00 + $ 0,00 #2')
+        self.assertEqual(self.auto.emitir_ticket_completo(fila, 2), '#5001', self.log())
+        compra = self.compras()[0]
+        self.assertEqual(compra['rateIndice'], 3)
+        self.assertEqual(compra['holders'][0]['firstName'], 'Ana')
+
+    def test_asistentes_obligatorios_el_formulario_ya_viene_abierto(self):
+        self.abrir(asistentes='obligatorio')
+        self.assertEqual(self.auto.emitir_ticket_completo(NOMINADA, 2), '#5001', self.log())
+        self.assertEqual(self.compras()[0]['holders'][0]['documentNumber'], '30111222')
+
+    def test_innominada_con_asistentes_obligatorios_falla_antes_de_reservar(self):
+        self.abrir(asistentes='obligatorio')
+        self.assertIsNone(self.auto.emitir_ticket_innominado(INNOMINADA, 2))
+        self.assertIn("exige cargar asistentes", self.auto.ultimo_error)
+        self.assertEqual(self.compras(), [])
+
+    def test_innominada_con_tarifa_sin_asistentes(self):
+        self.abrir(asistentes='no')
+        self.assertEqual(self.auto.emitir_ticket_innominado(INNOMINADA, 2), '#5001', self.log())
+
+    def test_evento_de_uruguay_no_acepta_dni(self):
+        self.abrir(pais='uy')
+        self.assertIsNone(self.auto.emitir_ticket_completo(NOMINADA, 2))
+        self.assertEqual(
+            self.auto.ultimo_error,
+            "Error - Este evento no acepta el tipo de documento 'DNI': el POS ofrece CI, Pasaporte, "
+            "Otro. Corregí la columna 'Tipo' de la fila")
+        self.assertEqual(self.compras(), [])
+
+    def test_evento_de_uruguay_con_ci(self):
+        self.abrir(pais='uy')
+        self.assertEqual(self.auto.emitir_ticket_completo(dict(NOMINADA, Tipo='CI'), 2), '#5001', self.log())
+        self.assertEqual(self.compras()[0]['holders'][0]['documentType'], 'CI')
+
+    def test_el_pos_no_acepta_los_datos_del_asistente(self):
+        self.abrir(guardar='invalido')
+        self.assertIsNone(self.auto.emitir_ticket_completo(NOMINADA, 2))
+        self.assertEqual(self.auto.ultimo_error,
+                         "Error - El POS no aceptó los datos del asistente: formato inválido")
+        self.assertEqual(self.compras(), [])
 
 
 if __name__ == '__main__':

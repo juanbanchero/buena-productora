@@ -50,7 +50,27 @@
   ?flujo=mapa — evento con mapa de butacas: no hay desplegable de sector ni
     combobox de tarifa.
 
-  window.estado guarda lo elegido, para que los tests lo lean.
+  Después de "Continuar" (bundle del 1/1/2027, modo Backoffice) el formulario
+  de tickets desaparece y siguen los pasos de la compra, uno por vez:
+  asistentes (según la tarifa) → Solicitante ("Omitir") → Forma de entrega
+  ("Quentro") → Distribución ("Enviar por email" + email + "Continuar") →
+  Cliente ("Omitir") → "Reservar entradas" → "Forma de pago" → "Resumen de
+  compra" → "Realizar otra venta" (formulario vacío otra vez).
+
+  ?asistentes=opcional (por defecto) — la tarifa pide asistentes y se pueden
+    saltear: aparece el botón "Cargar asistentes".
+  ?asistentes=obligatorio — el formulario del asistente viene abierto.
+  ?asistentes=no — la tarifa no pide asistentes: no hay nada que cargar.
+  ?sin_asistentes=General:2 — solo esa tarifa del sector no los pide (lo que
+    pasó en PDE con la primera de las dos "Cortesía" idénticas).
+  ?pais=uy — tipos de documento de Uruguay: CI, Pasaporte, Otro (sin DNI).
+  ?guardar=invalido — el POS no acepta los datos del asistente.
+  ?continuar=no_avanza — "Continuar" muestra un error y no avanza.
+  ?reserva=sin_cupo | dni_duplicado — "Reservar entradas" contesta con error.
+  ?pago=… — variantes de la pantalla de pago (ver más abajo, junto al código).
+
+  window.estado guarda lo elegido en el formulario y window.compras lo que
+  quedó reservado o pagado, para que los tests lo lean.
 -->
 <html lang="es">
 <head>
@@ -66,8 +86,14 @@
 </style>
 </head>
 <body>
-<h2>Hernan Cattaneo Sunsetstrip BA 2027</h2>
+<header>
+  <h1>Hernan Cattaneo Sunsetstrip BA 2027</h1>
+  <p id="compra" class="text-xs text-gray-400"></p>
+</header>
+<main>
 <form id="venta"></form>
+<div id="pasos"></div>
+</main>
 <script>
 const params = new URLSearchParams(location.search);
 const VIEJO = params.get('pos') === 'viejo';
@@ -144,7 +170,8 @@ const unica = lista => (lista.length === 1 ? lista[0] : null);
 // El evento de prueba lo demora a propósito, para probar que la ticketera
 // aguanta que el sector se habilite y se vuelva a dibujar un rato después.
 const DEMORA_MS = EVENTO === EVENTOS.prueba ? 150 : 0;
-const TIPOS_DOC = ['DNI', 'CI', 'Pasaporte', 'Otro'];
+// Los tipos de documento dependen del país del evento (?pais=uy: sin DNI)
+const TIPOS_DOC = params.get('pais') === 'uy' ? ['CI', 'Pasaporte', 'Otro'] : ['DNI', 'CI', 'Pasaporte', 'Otro'];
 
 window.estado = {show: null, sector: null, rate: null, rateIndice: null, documentType: null, clicksContinuar: 0};
 
@@ -186,7 +213,10 @@ function desplegable({nombre, etiqueta, opciones, deshabilitado, alElegir, elegi
   let lista = null;
   const d = {raiz, boton};
 
-  d.cerrar = () => { if (lista) { lista.remove(); lista = null; } abiertos.delete(d); boton.setAttribute('aria-expanded', 'false'); };
+  d.cerrar = () => {
+    if (lista) { lista.remove(); lista = null; }
+    abiertos.delete(d); boton.setAttribute('aria-expanded', 'false'); boton.removeAttribute('aria-controls');
+  };
   d.abrir = () => {
     boton.setAttribute('aria-expanded', 'true');
     abiertos.add(d);
@@ -194,6 +224,8 @@ function desplegable({nombre, etiqueta, opciones, deshabilitado, alElegir, elegi
     setTimeout(() => {
       if (!abiertos.has(d)) return;
       lista = crear(VIEJO ? 'ul' : 'div', {id: `headlessui-listbox-options-${rid()}`, role: 'listbox'});
+      // La maqueta del POS viejo no lo pone, para probar el camino sin él
+      if (!VIEJO) boton.setAttribute('aria-controls', lista.id);
       opciones.forEach(op => {
         const item = crear(VIEJO ? 'li' : 'div',
           {id: `headlessui-listbox-option-${rid()}`, role: 'option', tabindex: '-1', class: 'relative cursor-default py-2'},
@@ -294,6 +326,8 @@ function campoCantidad(input) {
 }
 
 const form = document.getElementById('venta');
+const zona = document.getElementById('pasos');
+const subtitulo = document.getElementById('compra');
 const continuar = crear('button', {type: 'submit', class: 'self-end bg-primary-600', disabled: true, text: 'Continuar'});
 const actualizar = () => {
   const e = window.estado;
@@ -323,55 +357,314 @@ function montarSector(habilitado, elegido = null) {
   selSector = nuevo;
 }
 
-if (FLUJO === 'calendario') {
-  form.appendChild(crear('div', {id: 'calendario', text: 'Enero 2027 (calendario de funciones)'}));
-  window.estado.show = null;
-} else {
-  window.estado.show = unica(FUNCIONES) ? unica(FUNCIONES).texto : null;  // getUniqueShow()
-  form.appendChild(desplegable({
-    nombre: 'items.0.show', etiqueta: 'Función', opciones: FUNCIONES, deshabilitado: false,
-    elegida: unica(FUNCIONES),
-    alElegir: op => {
-      window.estado.show = op.texto; window.estado.sector = null; window.estado.rate = null;
-      if (FLUJO !== 'mapa') {
-        // Habilita el sector y lo deja elegido si hay uno solo (getUniqueSector())
-        const aplicar = () => { montarSector(true, unica(SECTORES)); montarTarifa(unica(SECTORES)); actualizar(); };
-        if (DEMORA_MS) setTimeout(aplicar, DEMORA_MS); else aplicar();
-      }
-      actualizar();
-    }}).raiz);
+// El formulario de tickets. Se vuelve a montar vacío con "Realizar otra venta"
+// (en el POS, Sale-*.js: onReset cambia la key del formulario).
+function montarTickets() {
+  form.replaceChildren();
+  form.hidden = false;
+  selSector = null;
+  huecoTarifa = crear('div');
+  Object.assign(window.estado, {show: null, sector: null, rate: null, rateIndice: null, documentType: null});
+  if (FLUJO === 'calendario') {
+    form.appendChild(crear('div', {id: 'calendario', text: 'Enero 2027 (calendario de funciones)'}));
+    window.estado.show = null;
+  } else {
+    window.estado.show = unica(FUNCIONES) ? unica(FUNCIONES).texto : null;  // getUniqueShow()
+    form.appendChild(desplegable({
+      nombre: 'items.0.show', etiqueta: 'Función', opciones: FUNCIONES, deshabilitado: false,
+      elegida: unica(FUNCIONES),
+      alElegir: op => {
+        window.estado.show = op.texto; window.estado.sector = null; window.estado.rate = null;
+        if (FLUJO !== 'mapa') {
+          // Habilita el sector y lo deja elegido si hay uno solo (getUniqueSector())
+          const aplicar = () => { montarSector(true, unica(SECTORES)); montarTarifa(unica(SECTORES)); actualizar(); };
+          if (DEMORA_MS) setTimeout(aplicar, DEMORA_MS); else aplicar();
+        }
+        actualizar();
+      }}).raiz);
+  }
+  if (FLUJO !== 'mapa') {
+    const sectorInicial = window.estado.show ? unica(SECTORES) : null;
+    montarSector(!!window.estado.show, sectorInicial);
+    form.appendChild(huecoTarifa);
+    montarTarifa(sectorInicial);
+    const cantidad = crear('input', {id: 'items.0.quantity', name: 'items.0.quantity', type: 'number'});
+    form.appendChild(crear('div', {class: 'campo'}, [
+      crear('label', {for: 'items.0.quantity', text: 'Cantidad'}), cantidad]));
+    campoCantidad(cantidad);
+  } else {
+    form.appendChild(crear('div', {id: 'mapa', text: '(mapa de butacas)'}));
+  }
+  form.appendChild(continuar);
+  actualizar();
 }
-if (FLUJO !== 'mapa') {
-  const sectorInicial = window.estado.show ? unica(SECTORES) : null;
-  montarSector(!!window.estado.show, sectorInicial);
-  form.appendChild(huecoTarifa);
-  montarTarifa(sectorInicial);
-  const cantidad = crear('input', {id: 'items.0.quantity', name: 'items.0.quantity', type: 'number'});
-  form.appendChild(crear('div', {class: 'campo'}, [
-    crear('label', {for: 'items.0.quantity', text: 'Cantidad'}), cantidad]));
-  campoCantidad(cantidad);
-} else {
-  form.appendChild(crear('div', {id: 'mapa', text: '(mapa de butacas)'}));
-}
-form.appendChild(continuar);
-actualizar();
-form.addEventListener('submit', e => { e.preventDefault(); window.estado.clicksContinuar++; });
+montarTickets();
 
-// Paso "Cargar asistentes": el desplegable de tipo de documento
-const asistentes = crear('div', {id: 'asistentes'});
-const cargar = crear('button', {type: 'button', text: 'Cargar asistentes'});
-cargar.addEventListener('click', () => {
-  asistentes.appendChild(crear('div', {class: 'campo'}, [
-    crear('label', {for: 'holders.0.firstName', text: 'Nombre'}),
-    crear('input', {id: 'holders.0.firstName', name: 'holders.0.firstName'})]));
-  asistentes.appendChild(desplegable({
-    nombre: 'holders.0.documentType', etiqueta: 'Tipo de documento',
-    opciones: TIPOS_DOC.map(t => ({texto: t})), deshabilitado: false,
-    alElegir: op => { window.estado.documentType = op.texto; }}).raiz);
-  cargar.remove();
+// ---------------------------------------------------------------------------
+// Después de "Continuar": los pasos de la compra (Sale-*.js, clase de la
+// compra: showStep / isHolderStep / showRequesterStep…), en modo Backoffice
+// como lo usa Buena. Cada paso resuelto se pliega en una tarjeta y aparece el
+// siguiente; el formulario de tickets desaparece (queda la tarjeta "Tickets").
+// ---------------------------------------------------------------------------
+let venta = null;
+const alerta = texto => crear('div', {role: 'alert', class: 'rounded-md bg-red-50 p-4'},
+  [crear('p', {class: 'text-sm leading-5 font-medium text-red-800', text: texto})]);
+const paso = (titulo, hijos) => crear('div', {class: 'bg-white shadow-2xl sm:rounded'},
+  [crear('h2', {class: 'text-primary-600 border-b px-4 py-4 text-lg font-bold', text: titulo}), ...hijos]);
+const tarjeta = (titulo, hijos) => crear('div', {class: 'tarjeta'},
+  [crear('h4', {text: titulo}), ...hijos]);
+const grupo = (opciones, alElegir) => crear('div', {class: 'grid w-full grid-cols-1 gap-4'},
+  opciones.map(texto => {
+    const b = crear('button', {type: 'button', class: 'group ring-primary-500 relative flex rounded-lg border p-4'},
+      [crear('div', {class: 'flex-1'}, [crear('span', {class: 'block text-sm font-medium', text: texto})])]);
+    b.addEventListener('click', () => alElegir(texto));
+    return b;
+  }));
+
+// Si la tarifa pide asistentes (holderConfiguration de la tarifa en el POS):
+// 'opcional' → botón "Cargar asistentes"; 'obligatorio' → el formulario
+// directo, sin "No completar"; 'no' → no hay paso de asistentes.
+function asistentesDeLaTarifa() {
+  const [sector, indice] = (params.get('sin_asistentes') || ':').split(':');
+  if (sector === window.estado.sector && Number(indice) === window.estado.rateIndice) return 'no';
+  return params.get('asistentes') || 'opcional';
+}
+
+form.addEventListener('submit', e => {
+  e.preventDefault();
+  window.estado.clicksContinuar++;
+  if (FLUJO !== 'general' || continuar.disabled) return;
+  if (params.get('continuar') === 'no_avanza') {
+    form.appendChild(alerta('Supera el límite máximo'));
+    return;
+  }
+  venta = {asistentes: asistentesDeLaTarifa(), pasoAsistentes: false, holders: undefined,
+           requester: undefined, delivery: undefined, distribution: undefined, client: undefined};
+  form.hidden = true;
+  form.replaceChildren();  // el formulario de tickets deja de existir
+  dibujarPasos();
 });
-document.body.appendChild(cargar);
-document.body.appendChild(asistentes);
+
+function formAsistentes() {
+  const f = crear('form', {class: 'flex w-full flex-col'});
+  const campo = (nombre, etiqueta) => crear('div', {class: 'campo'}, [
+    crear('label', {for: nombre, text: etiqueta}), crear('input', {id: nombre, name: nombre})]);
+  f.appendChild(crear('h4', {class: 'font-semibold', text: 'Asistente #1'}));
+  f.appendChild(campo('holders.0.firstName', 'Nombre'));
+  f.appendChild(campo('holders.0.lastName', 'Apellido'));
+  // El POS deja elegido el primer tipo de documento del país del evento
+  window.estado.documentType = TIPOS_DOC[0];
+  f.appendChild(desplegable({
+    nombre: 'holders.0.documentType', etiqueta: 'Tipo doc.',
+    opciones: TIPOS_DOC.map(t => ({texto: t})), deshabilitado: false, elegida: {texto: TIPOS_DOC[0]},
+    alElegir: op => { window.estado.documentType = op.texto; }}).raiz);
+  f.appendChild(campo('holders.0.documentNumber', 'Número'));
+  const pie = crear('div', {class: 'mt-4 flex flex-row-reverse space-x-4 border-t pt-4'},
+    [crear('button', {type: 'submit', text: 'Guardar asistentes'})]);
+  if (venta.asistentes === 'opcional') {
+    const no = crear('button', {type: 'button', text: 'No completar'});
+    no.addEventListener('click', () => { venta.pasoAsistentes = false; venta.holders = undefined; dibujarPasos(); });
+    pie.appendChild(no);
+  }
+  f.appendChild(pie);
+  f.addEventListener('submit', e => {
+    e.preventDefault();
+    f.querySelectorAll('[role=alert]').forEach(a => a.remove());
+    const v = id => document.getElementById(id).value.trim();
+    const holder = {firstName: v('holders.0.firstName'), lastName: v('holders.0.lastName'),
+                    documentType: window.estado.documentType, documentNumber: v('holders.0.documentNumber')};
+    if (!holder.firstName || !holder.lastName || !holder.documentNumber || params.get('guardar') === 'invalido') {
+      f.appendChild(crear('p', {role: 'alert', class: 'text-sm text-red-600', text: 'formato inválido'}));
+      return;
+    }
+    venta.holders = [holder]; venta.pasoAsistentes = false;
+    dibujarPasos();
+  });
+  return f;
+}
+
+function dibujarPasos() {
+  zona.replaceChildren();
+  zona.appendChild(tarjeta('Tickets', [crear('p', {text: `${window.estado.sector} · ${window.estado.rate} · ${window.estado.quantity}`})]));
+
+  // Asistentes (isHolderStep)
+  if (venta.asistentes !== 'no') {
+    const abierto = venta.pasoAsistentes || (venta.asistentes === 'obligatorio' && !venta.holders);
+    if (abierto) { zona.appendChild(paso('Asistente', [formAsistentes()])); return; }
+    if (venta.holders) {
+      zona.appendChild(tarjeta('Asistente', venta.holders.map(h =>
+        crear('p', {text: `${h.firstName} ${h.lastName} ${h.documentNumber}`}))));
+    } else {
+      const cargar = crear('button', {type: 'button', text: 'Cargar asistentes'});
+      cargar.addEventListener('click', () => { venta.pasoAsistentes = true; dibujarPasos(); });
+      zona.appendChild(tarjeta('Asistente', [cargar]));
+    }
+  }
+
+  // Solicitante (solo Backoffice): el submit dice "Omitir" si no se eligió uno
+  if (venta.requester === undefined) {
+    const f = crear('form', {class: 'flex w-full flex-col space-y-4'}, [
+      crear('input', {id: 'requester', role: 'combobox', placeholder: 'Buscar solicitante'}),
+      crear('button', {id: `headlessui-combobox-button-${rid()}`, type: 'button', 'aria-haspopup': 'listbox', text: '▾'}),
+      crear('button', {type: 'submit', class: 'self-end bg-primary-600', text: 'Omitir'})]);
+    f.addEventListener('submit', e => { e.preventDefault(); venta.requester = null; dibujarPasos(); });
+    zona.appendChild(paso('Solicitante', [f]));
+    return;
+  }
+  zona.appendChild(tarjeta('Solicitante', [crear('p', {text: 'Sin origen'})]));
+
+  // Forma de entrega
+  if (!venta.delivery) {
+    zona.appendChild(paso('Forma de entrega', [grupo(['Quentro', 'Ticket digital'],
+      texto => { venta.delivery = texto; dibujarPasos(); })]));
+    return;
+  }
+  zona.appendChild(tarjeta('Forma de entrega', [crear('p', {text: venta.delivery})]));
+
+  // Distribución: "Enviar por email" pide el email y "Continuar"
+  if (!venta.distribution) {
+    const f = crear('form', {class: 'flex w-full flex-col space-y-4'});
+    const hueco = crear('div', {class: 'space-y-4 pt-5'});
+    const seguir = crear('button', {type: 'submit', class: 'self-end bg-primary-600', disabled: true, text: 'Continuar'});
+    let tipo = null;
+    f.appendChild(grupo(['Enviar por email', 'Usuario', 'Reserva', 'Quentro ID del cliente'], texto => {
+      tipo = texto; seguir.disabled = false; hueco.replaceChildren();
+      if (texto === 'Enviar por email') hueco.appendChild(crear('input', {id: 'email', name: 'email', type: 'email'}));
+    }));
+    f.appendChild(hueco); f.appendChild(seguir);
+    f.addEventListener('submit', e => {
+      e.preventDefault();
+      const email = document.getElementById('email');
+      if (tipo !== 'Enviar por email' || !email || !email.value.trim()) return;
+      venta.distribution = {tipo, email: email.value.trim()};
+      dibujarPasos();
+    });
+    zona.appendChild(paso('Distribución', [f]));
+    return;
+  }
+  zona.appendChild(tarjeta('Distribución', [crear('p', {text: venta.distribution.email})]));
+
+  // Cliente (solo Backoffice): buscador con un "Omitir" chico abajo
+  if (venta.client === undefined) {
+    const omitir = crear('button', {type: 'button', class: 'text-xs', text: 'Omitir'});
+    omitir.addEventListener('click', () => { venta.client = null; dibujarPasos(); });
+    zona.appendChild(crear('div', {class: 'mx-auto divide-y bg-white shadow-2xl'}, [
+      crear('input', {placeholder: 'Buscar'}),
+      crear('div', {class: 'flex justify-end space-x-4 border-t bg-white p-4'}, [omitir])]));
+    return;
+  }
+  zona.appendChild(tarjeta('Cliente', [crear('p', {text: 'Sin cliente'})]));
+
+  // Reservar
+  const caja = crear('div', {class: 'flex flex-col space-y-3 py-3 pl-4'});
+  const reservar = crear('button', {type: 'button', class: 'self-end bg-primary-600 text-base', text: 'Reservar entradas'});
+  reservar.addEventListener('click', () => {
+    caja.querySelectorAll('[role=alert]').forEach(a => a.remove());
+    const error = {sin_cupo: 'No hay asientos disponibles', dni_duplicado: 'duplicatedDocuments'}[params.get('reserva')];
+    if (error) { caja.insertBefore(alerta(error), reservar); return; }
+    setTimeout(pantallaDePago, Number(params.get('demora_reserva') || 80));
+  });
+  caja.appendChild(reservar);
+  zona.appendChild(caja);
+}
+
+// ---------------------------------------------------------------------------
+// "Forma de pago" (Sale-*.js + radio-group-*.js). Las formas son
+// <span role="radio"> dentro de <div role="radiogroup">: hasta la migración
+// eran <div role="radio"> (?pago=div las dibuja así). "Pagar" está
+// deshabilitado hasta elegir una. El encabezado dice "Compra: #123" desde que
+// se reserva: ese número todavía NO es una entrada emitida.
+//
+//   ?pago=sin_cortesia   el evento no tiene la forma de pago Cortesía
+//   ?pago=deshabilitada  Cortesía está, pero deshabilitada
+//   ?pago=otro_nombre    el gateway se llama "Cortesía Buena"
+//   ?pago=rechazado      al pagar, el POS contesta con un error y no avanza
+//   ?pago=colgado        al pagar no pasa nada (ni resumen ni error)
+//   ?pago=lento          el resumen tarda 1,5 s
+//
+// window.compras lleva cada reserva: {id, estado: 'RESERVED' | 'APPROVED',
+// formaDePago, sector, rate, rateIndice, quantity, holders, email}. Es lo que
+// sabe "el servidor": sobrevive a recargar la página (sessionStorage), igual
+// que en el POS una reserva sin pagar sigue tomada aunque la página se vaya.
+// ---------------------------------------------------------------------------
+window.compras = JSON.parse(sessionStorage.getItem('compras') || '[]');
+const guardarCompras = () => sessionStorage.setItem('compras', JSON.stringify(window.compras));
+function pantallaDePago() {
+  const compra = {id: 5000 + window.compras.length + 1, estado: 'RESERVED', formaDePago: null,
+    sector: window.estado.sector, rate: window.estado.rate, rateIndice: window.estado.rateIndice,
+    quantity: window.estado.quantity, holders: venta.holders || null, email: venta.distribution.email};
+  window.compras.push(compra);
+  guardarCompras();
+  subtitulo.textContent = `Compra: #${compra.id}`;
+  const modo = params.get('pago');
+  const cortesia = modo === 'otro_nombre' ? 'Cortesía Buena' : 'Cortesía';
+  const formas = ['Débito', 'Crédito', 'Efectivo', 'Transferencia bancaria']
+    .concat(modo === 'sin_cortesia' ? [] : [cortesia]);
+
+  const f = crear('form', {id: 'pago'});
+  const pagar = crear('button', {type: 'submit', class: 'bg-primary-600 text-base', disabled: true, text: 'Pagar'});
+  const extra = crear('div');
+  const radios = formas.map(nombre => {
+    const deshabilitada = modo === 'deshabilitada' && nombre === cortesia;
+    const r = crear(modo === 'div' ? 'div' : 'span', {
+      id: `headlessui-radio-${rid()}`, role: 'radio', 'aria-checked': 'false', tabindex: '-1',
+      'aria-disabled': deshabilitada ? 'true' : null,
+      class: 'flex items-center justify-center rounded-md border px-3 py-3 text-sm font-medium'},
+      [crear('i', {class: 'mr-2 -ml-1 h-5 w-5'}), crear('p', {text: nombre})]);
+    if (!deshabilitada) r.addEventListener('click', () => {
+      radios.forEach(o => o.setAttribute('aria-checked', o === r ? 'true' : 'false'));
+      compra.formaDePago = nombre;
+      guardarCompras();
+      pagar.disabled = false;
+      extra.replaceChildren();
+      if (nombre === cortesia) extra.appendChild(crear('div', {class: 'grid grid-cols-2 gap-4 p-5'}, [
+        crear('input', {id: 'reference', name: 'reference'}),
+        crear('textarea', {id: 'description', name: 'description'})]));
+    });
+    return r;
+  });
+  const ver = crear('button', {type: 'button', text: 'Ver detalle'});
+  f.appendChild(paso('Forma de pago', [
+    crear('div', {class: 'bg-primary-400/10 flex flex-col items-center'}, [crear('span', {class: 'text-2xl font-medium', text: '$ 0,00'}), ver]),
+    crear('div', {id: `headlessui-radiogroup-${rid()}`, role: 'radiogroup', class: 'mt-2'},
+      [crear('div', {class: 'grid gap-3 sm:grid-cols-2 md:grid-cols-3'}, radios)]),
+    extra,
+    crear('div', {class: 'flex justify-end'}, [pagar])]));
+  f.addEventListener('submit', e => {
+    e.preventDefault();
+    if (pagar.disabled) return;
+    window.estado.clicksPagar = (window.estado.clicksPagar || 0) + 1;
+    if (modo === 'colgado') return;
+    if (modo === 'rechazado') {
+      f.querySelectorAll('[role=alert]').forEach(a => a.remove());
+      pagar.parentNode.before(alerta('El pago fue rechazado'));
+      return;
+    }
+    pagar.disabled = true;
+    setTimeout(() => resumenDeCompra(compra), modo === 'lento' ? 1500 : 80);
+  });
+  zona.replaceChildren(f);
+}
+
+function resumenDeCompra(compra) {
+  compra.estado = 'APPROVED';
+  guardarCompras();
+  // El POS escribe "#" y el número como dos nodos de texto del mismo <p>
+  const numero = crear('p', {class: 'mt-1 text-sm leading-5 text-gray-500'});
+  numero.append('#', String(compra.id));
+  const otra = crear('button', {type: 'button', text: 'Realizar otra venta'});
+  otra.addEventListener('click', () => {
+    venta = null;
+    subtitulo.textContent = '';
+    zona.replaceChildren();
+    montarTickets();
+  });
+  zona.replaceChildren(crear('div', {class: 'overflow-hidden bg-white shadow sm:rounded-lg'}, [
+    crear('div', {class: 'border-b border-gray-200 px-4 py-5 sm:px-6'}, [
+      crear('h3', {class: 'text-lg leading-6 font-medium text-gray-900', text: 'Resumen de compra'}), numero]),
+    crear('dl', {}, [crear('dt', {text: 'Tarifa'}), crear('dd', {text: `${compra.quantity} x ${compra.sector} - ${compra.rate}`})]),
+    crear('div', {class: 'flex flex-col gap-4 border-t border-gray-200 px-4 py-5'}, [otra])]));
+}
 </script>
 </body>
 </html>

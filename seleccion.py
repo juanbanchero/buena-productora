@@ -335,3 +335,69 @@ def elegir_exacta(valor_sheet, opciones, nombre):
         raise SeleccionError(
             f"{nombre} '{valor_sheet}' no existe. Opciones: {', '.join(opciones)}")
     raise SeleccionError(f"{nombre} '{valor_sheet}' aparece repetido en el POS")
+
+
+def elegir_tipo_documento(valor_sheet, opciones):
+    """Índice del tipo de documento de la fila. Como elegir_exacta, pero si el
+    evento no lo acepta lo dice sin vueltas: los tipos dependen del país del
+    evento (uno de Uruguay ofrece CI, Pasaporte y Otro; no DNI) y lo que hay
+    que corregir es la planilla."""
+    try:
+        return elegir_exacta(valor_sheet, opciones, 'Tipo de documento')
+    except SeleccionError:
+        buscado = normalizar(valor_sheet)
+        if not buscado or any(normalizar(o) == buscado for o in opciones):
+            raise
+    raise SeleccionError(
+        f"Este evento no acepta el tipo de documento '{valor_sheet}': el POS ofrece "
+        f"{', '.join(opciones)}. Corregí la columna 'Tipo' de la fila")
+
+
+# ---------------------------------------------------------------------------
+# Pantalla "Forma de pago" (después de "Reservar entradas")
+# ---------------------------------------------------------------------------
+# Del bundle público del POS (Sale-*.js, radio-group-*.js):
+#
+#   - Las formas de pago son un RadioGroup de Headless UI v2:
+#     <div role="radiogroup"> con un <span role="radio" aria-checked="…"> por
+#     forma, y adentro un <p> con el nombre. Hasta la migración del frontend
+#     cada forma era un <div role="radio">: por eso se busca por rol y no por
+#     etiqueta.
+#   - El nombre es el del gateway configurado en el evento o, si no tiene, la
+#     traducción ("Cortesía", "Efectivo", "Débito"…).
+#   - "Pagar" es un <button type="submit"> DESHABILITADO hasta elegir forma.
+#   - Pagado, el POS muestra "Resumen de compra" con un <p>#123</p>. Mientras
+#     se paga, el encabezado ya dice "Compra: #123": ese número es el de la
+#     RESERVA y no alcanza para dar la fila por emitida.
+XPATH_FORMAS_DE_PAGO = "//*[@role='radiogroup']//*[@role='radio']"
+XPATH_BOTON_PAGAR = "//button[@type='submit' and contains(., 'Pagar')]"
+FORMA_DE_PAGO = 'Cortesía'
+
+_NUMERO_DE_COMPRA = re.compile(r'^#\s*(\d+)$')
+
+
+def elegir_forma_de_pago(nombre, opciones):
+    """Índice en `opciones` (los nombres de las formas de pago que muestra el
+    POS) de la forma `nombre`. Exacta primero; si no, la única que la contiene
+    ("Cortesía Buena"). Nunca "la primera": pagar con otra forma es cobrar."""
+    buscado = normalizar(nombre)
+    normalizadas = [normalizar(o) for o in opciones]
+    candidatas = [i for i, o in enumerate(normalizadas) if o == buscado]
+    if not candidatas:
+        candidatas = [i for i, o in enumerate(normalizadas) if buscado in o]
+    if len(candidatas) == 1:
+        return candidatas[0]
+    ofrece = ', '.join(opciones) if opciones else 'ninguna'
+    if not candidatas:
+        raise SeleccionError(
+            f"El POS no ofrece la forma de pago '{nombre}' en este evento. Ofrece: {ofrece}")
+    raise SeleccionError(
+        f"Hay más de una forma de pago '{nombre}' en el POS: "
+        f"{' | '.join(opciones[i] for i in candidatas)}")
+
+
+def numero_de_compra(texto):
+    """'#123' si `texto` es un número de compra y nada más ('#123', '# 123');
+    None si no. "Compra: #123" (el encabezado durante el pago) da None."""
+    m = _NUMERO_DE_COMPRA.match(normalizar(texto))
+    return f"#{m.group(1)}" if m else None
